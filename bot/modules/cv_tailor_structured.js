@@ -39,6 +39,41 @@ function roleEndYear(dates) {
   return ys ? +ys[ys.length - 1] : null;
 }
 const capFor = (role, i) => { const end = roleEndYear(role && role.dates); return end && new Date().getFullYear() - end > 10 ? 1 : bulletCap(i); };
+// Bring the most relevant work forward, using only what the CV already has. Nothing is added
+// and dates are never reordered:
+//  1. Roles the person holds now (a side project or second job "to Present") are ordered by how
+//     well they fit the advert, so a relevant current role isn't buried under an unrelated one.
+//  2. If an earlier role (within 10 years) fits the advert clearly better than the role holding the
+//     most bullets, the two swap bullet allowances. The total stays the same, so the length doesn't grow.
+// Returns the roles in order and the bullet allowance for each.
+const isCurrentRole = (role) => /present|current|now|to date/i.test(String(role && role.dates || ''));
+function roleScore(role, jdSet) {
+  const top = (role.bullets || []).map((b) => bulletJDScore(b, jdSet)).sort((a, z) => z - a).slice(0, 3);
+  return top.reduce((n, x) => n + x, 0) + 2 * bulletJDScore(role.title || '', jdSet);
+}
+function relevantFirst(experience, jdSet) {
+  const roles = [...(experience || [])];
+  const score = new Map(roles.map((r) => [r, roleScore(r, jdSet)]));
+  let lead = 0;
+  while (lead < roles.length && isCurrentRole(roles[lead])) lead++;
+  if (lead > 1) {
+    const group = roles.slice(0, lead);
+    const best = group.reduce((m, r) => (score.get(r) > score.get(m) ? r : m), group[0]);
+    // Only move a role when it clearly fits better, so small differences don't shuffle the CV.
+    if (best !== group[0] && score.get(best) >= score.get(group[0]) + 2) {
+      roles.splice(roles.indexOf(best), 1); roles.unshift(best);
+    }
+  }
+  const caps = roles.map((r, i) => capFor(r, i));
+  const top = caps.indexOf(Math.max(...caps));
+  let bestI = -1;
+  roles.forEach((r, i) => { if (caps[i] > 1 && (bestI < 0 || score.get(r) > score.get(roles[bestI]))) bestI = i; });
+  if (bestI >= 0 && bestI !== top) {
+    const a = score.get(roles[bestI]), b = score.get(roles[top]);
+    if (a >= b + 2 && a >= b * 1.5 && (roles[bestI].bullets || []).length > caps[bestI]) [caps[bestI], caps[top]] = [caps[top], caps[bestI]];
+  }
+  return { roles, caps };
+}
 // At most this many skills categories (the ones that match the advert best).
 const MAX_SKILL_GROUPS = 4;
 const MAX_SKILL_ITEMS = 12;
@@ -408,12 +443,12 @@ function unsafeRewrite(orig, rw, matched, jd = '', cvCorpus = '') {
   return borrowed.length ? `advert wording (${borrowed.join(', ')})` : '';
 }
 
-async function selectAndRewordBullets(role, jdExcerpt, roleIndex = 0, kw = {}) {
+async function selectAndRewordBullets(role, jdExcerpt, roleIndex = 0, kw = {}, cap = null) {
   const bullets = role.bullets || [];
   if (!bullets.length) return bullets;
 
   // The candidate's own bullets, most job-relevant first. Selection never changes wording.
-  const ordered = rankBullets(bullets, jdKeywordSet(jdExcerpt), roleIndex, capFor(role, roleIndex));
+  const ordered = rankBullets(bullets, jdKeywordSet(jdExcerpt), roleIndex, cap || capFor(role, roleIndex));
   const indexed = ordered.map((b, i) => `[${i + 1}] ${b}`).join('\n');
 
   const prompt = `You are lightly editing a candidate's CV bullet points for one specific job. These are their real words and a recruiter should still recognise them as such. Most bullets need little or no change.
@@ -582,7 +617,10 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
 
   if (!await llmAvailable()) {
     console.log('  [Tailor] AI unavailable: keeping the CV as written, no JD tailoring');
-    out.experience.forEach((role, i) => { role.bullets = rankBullets(role.bullets, jdKeywordSet((jdText || '').substring(0, 3000)), i, capFor(role, i)); });
+    const set0 = jdKeywordSet((jdText || '').substring(0, 3000));
+    const rf0 = relevantFirst(out.experience, set0);
+    out.experience = rf0.roles;
+    out.experience.forEach((role, i) => { role.bullets = rankBullets(role.bullets, set0, i, rf0.caps[i]); });
     return style(out);
   }
 
@@ -612,8 +650,11 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
 
   // 2. Bullets — select most relevant per role AND lightly reword to the JD,
   //    rejecting any rewrite that introduces a new fact (sequential = rate-limit safe)
+  const rf = relevantFirst(out.experience, jdKeywordSet(jd));
+  if (rf.roles[0] !== out.experience[0]) console.log(`  [Tailor] Moved "${rf.roles[0].title}" to the top of current roles (best fit)`);
+  out.experience = rf.roles;
   for (const [i, role] of out.experience.entries()) {
-    role.bullets = await selectAndRewordBullets(role, jd, i, kw);
+    role.bullets = await selectAndRewordBullets(role, jd, i, kw, rf.caps[i]);
   }
   console.log(`  [Tailor] Bullets selected + lightly reworded for ${out.experience.length} role(s)`);
 
@@ -636,4 +677,4 @@ function structuredText(t) {
   ].filter(Boolean).join('\n');
 }
 
-module.exports = { tailorStructured, structuredText, _test: { borrowedAdvertWords, matchCVCapitals, houseStyle, headlineFromJobTitle, unsafeRewrite, rankBullets, introducesNewFacts, isWeavable, significantTokens, originalIndex, midSentenceNames, hasPhrase, CLAIM_PHRASES } };
+module.exports = { tailorStructured, structuredText, _test: { relevantFirst, borrowedAdvertWords, matchCVCapitals, houseStyle, headlineFromJobTitle, unsafeRewrite, rankBullets, introducesNewFacts, isWeavable, significantTokens, originalIndex, midSentenceNames, hasPhrase, CLAIM_PHRASES } };
