@@ -603,6 +603,28 @@ setTimeout(resumeAfterChromeStart, 2000);
   loadConfig().catch(() => {});
 })();
 
+// One time (0.5.97): "strict" is no longer offered in setup. Anyone on strict who sent fewer than 3
+// applications in the last week while 5 or more jobs were skipped as not close enough is moved to
+// balanced, and the dashboard says so once.
+(async () => {
+  const s = await store.get('settings');
+  if (s.strictReview) return;
+  const prof = await store.get('profile');
+  const level = prof.matchLevel || (Number(prof.minScore) >= 70 ? 'strict' : 'balanced');
+  if (level === 'strict') {
+    const week = Date.now() - 7 * 864e5;
+    const jobs = await store.jobs();
+    const sent = jobs.filter((j) => j.status === 'applied' && Date.parse(j.updatedAt || 0) >= week).length;
+    const tooFar = jobs.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && Date.parse(j.updatedAt || 0) >= week);
+    if (sent < 3 && tooFar.length >= 5) {
+      await store.patch('profile', { matchLevel: 'balanced', minScore: null });
+      for (const j of tooFar) await store.updateJob(j.jobId, { status: 'pending', reason: '', retryCount: 0 });
+      await store.set('strictNotice', 'show');
+    }
+  }
+  await store.patch('settings', { strictReview: true });
+})();
+
 // One time: the match check now looks at the advert's must-haves only. Jobs from the last two
 // weeks skipped under the old 45% rule get checked again (one AI call each).
 (async () => {
@@ -977,6 +999,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     const tooFar = all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && Date.parse(j.updatedAt || 0) >= weekAgo);
     const anyExtra = Object.values(settings.extraSites || {}).some(Boolean);
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra;
+    const strictNotice = (await store.get('strictNotice')) === 'show';
     const offerWider = tooFar.length >= 8 && profile.matchLevel !== 'wide' && !settings.widerOfferOff;
     // Ask for a Chrome Web Store review only once Job-AI has clearly helped: 10+ applications sent.
     // "Not now" asks again in 14 days, at most twice; a click on Leave a review never asks again.
@@ -1062,6 +1085,7 @@ VIEWS.dashboard = async function renderDashboardView() {
         : `<div class="no-license-banner"><span>Set up Job-AI to run the Agents. It takes a few minutes.</span><button class="no-license-cta" id="nl-setup">Set up Job-AI →</button></div>`}
 
       ${userNotice ? `<div class="card user-notice" id="user-notice"><div class="un-text"><strong>${esc(userNotice.title)}</strong><span>${esc(userNotice.body)}</span></div><div class="un-actions">${userNotice.action !== 'none' ? `<button class="primary" id="un-go">${esc(userNotice.button || NOTICE_BTN[userNotice.action] || 'Go')}</button>` : ''}<button class="welcome-skip-link" id="un-no">${userNotice.action === 'none' ? 'Got it' : 'Not now'}</button></div></div>` : ''}
+      ${strictNotice ? `<div class="no-license-banner"><span><strong>We widened your match a little.</strong> "Very close matches only" was skipping most jobs, so Job-AI now uses the normal check. Every job still has to fit your CV.</span><span style="display:flex;gap:8px"><button class="welcome-skip-link" id="strict-ok">OK</button><button class="welcome-skip-link" id="strict-undo">Keep close matches only</button></span></div>` : ''}
       ${extraNotice ? `<div class="no-license-banner"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
       ${offerWider ? `<div class="no-license-banner"><span>${tooFar.length} jobs this week were skipped as not a close enough match. Try a wider match?</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Try Wider</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
@@ -1336,6 +1360,8 @@ VIEWS.dashboard = async function renderDashboardView() {
       const h = [...document.querySelectorAll('h3')].find((x) => x.textContent.trim() === 'Extra job sites');
       if (h) { h.closest('.card').scrollIntoView({ behavior: 'smooth', block: 'center' }); h.closest('.card').style.outline = '2px solid var(--accent, #2563eb)'; }
     });
+    $('#strict-ok')?.addEventListener('click', async () => { await store.set('strictNotice', 'done'); renderDashboard(); });
+    $('#strict-undo')?.addEventListener('click', async () => { await store.patch('profile', { matchLevel: 'strict', minScore: null }); await store.set('strictNotice', 'done'); await loadConfig(); renderDashboard(); });
     $('#extra-no')?.addEventListener('click', async () => { await store.set('extraNotice', 'done'); renderDashboard(); });
     $('#wider-no')?.addEventListener('click', async () => { await store.patch('settings', { widerOfferOff: true }); renderDashboard(); });
     $('#review-yes')?.addEventListener('click', async () => { await store.patch('settings', { reviewDone: true }); openTab('https://chromewebstore.google.com/detail/hbfkpomidmgkeadanjcjilpdbcjacjgm/reviews'); renderDashboard(); });
@@ -1965,7 +1991,7 @@ VIEWS.search = async function renderSearch() {
       <div class="field"><label>Blocked companies (one per line)</label><textarea id="s-block" class="tracd" rows="5" placeholder="e.g. Agency name">${esc((profile.blockedCompanies || []).join('\n'))}</textarea></div>
       <div class="field"><label>Search location</label><input id="s-where" type="text" value="${esc(profile.searchLocation || REGION_COUNTRY[regionOf(settings)])}"></div>
       <div class="field"><label>Maximum job posting age</label><select id="s-age">${[['r86400', 'Past 24 hours'], ['r604800', 'Past week'], ['r1209600', 'Past 2 weeks'], ['r2592000', 'Past month']].map(([v, l]) => `<option value="${v}" ${(profile.jobAge || 'r1209600') === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
-      <div class="field"><label>How close a match</label><select id="s-level">${[['wide', 'Wider: apply to more jobs'], ['balanced', 'Balanced (recommended)'], ['strict', 'Strict: close matches only']].map(([v, l]) => `<option value="${v}" ${(profile.matchLevel || (Number(profile.minScore) >= 70 ? 'strict' : 'balanced')) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="field"><label class="check"><input type="checkbox" id="s-strict" ${(profile.matchLevel || (Number(profile.minScore) >= 70 ? 'strict' : 'balanced')) === 'strict' ? 'checked' : ''}> Only apply to very close matches</label><p class="muted" style="margin:4px 0 0;font-size:12.5px">Every job is already checked against your CV. Turning this on applies to far fewer jobs.</p></div>
       <div class="field"><label>Where you want to work</label><div class="tracd-sectors">${[['remote', 'Remote'], ['hybrid', 'Hybrid'], ['onsite', 'On-site']].map(([v, l]) => `<label class="sector-chip"><input type="checkbox" class="s-wt" value="${v}" ${(profile.workTypePriority || ['remote', 'hybrid', 'onsite']).includes(v) ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <div class="field"><label>Contract</label><div class="tracd-sectors">${[['full_time', 'Full-time'], ['part_time', 'Part-time'], ['contract', 'Fixed-term / contract']].map(([v, l]) => `<label class="sector-chip"><input type="checkbox" class="s-type" value="${v}" ${(profile.employmentType || ['full_time']).includes(v) ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <div class="field"><label>Applications a day</label><select id="s-cap">${[5, 10, 15, 20, 25].map((n) => `<option value="${n}" ${Number(settings.dailyCap || 15) === n ? 'selected' : ''} ${n > cfg.PLAN_CAP ? 'disabled' : ''}>${n}${n > cfg.PLAN_CAP ? ' (Pro)' : ''}</option>`).join('')}</select></div>
@@ -1990,7 +2016,7 @@ VIEWS.search = async function renderSearch() {
   $('#s-save').addEventListener('click', async () => {
     await store.patch('profile', {
       searchTerms: lines('#s-terms').slice(0, 40), excludeKeywords: lines('#s-exclude').slice(0, 80),
-      searchLocation: $('#s-where').value.trim() || 'United Kingdom', matchLevel: $('#s-level').value, minScore: null,
+      searchLocation: $('#s-where').value.trim() || 'United Kingdom', matchLevel: $('#s-strict').checked ? 'strict' : (profile.matchLevel === 'wide' ? 'wide' : 'balanced'), minScore: null,
       workTypePriority: $$('.s-wt:checked').map((c) => c.value), employmentType: $$('.s-type:checked').map((c) => c.value),
     });
     await store.patch('profile', { blockedCompanies: lines('#s-block').slice(0, 100), jobAge: $('#s-age').value });
