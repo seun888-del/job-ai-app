@@ -98,16 +98,16 @@ export class SiteAgent {
         if (globalThis.__jobaiSiteAuth) globalThis.__jobaiSiteAuth(this.source, !!ok);
         if (!ok) { this.log(`Not signed in. Press "Sign in again" on the ${this.label} card, then it carries on.`); await this.wait(Date.now() + 2 * 60 * 1000); continue; }
         if (globalThis.__jobaiStep) globalThis.__jobaiStep('site_connected');
-        // First win: until the very first application has gone out, find a few jobs, tailor
-        // until one is ready and send it straight away, so a new user sees it working in
-        // minutes instead of after a full round of searching and tailoring.
-        this.firstWin = !(await store.jobs()).some((j) => j.status === 'applied');
-        await this.search().catch((e) => this.log('Search error: ' + e.message));
-        await this.scorePending({ untilOneReady: this.firstWin });
-        await this.applyReady();
-        // After the first one is out, check the rest of this round's jobs straight away.
-        // Search again only if the first search stopped early to get that one out (Company Sites).
-        if (this.firstWin) { this.firstWin = false; if (this.cutShort) { this.cutShort = false; await this.search().catch((e) => this.log('Search error: ' + e.message)); } await this.scorePending(); await this.applyReady(); }
+        // Applications start going out within minutes of Start: a search that finds a few good
+        // jobs stops early (cutShort, Company Sites), those are tailored and sent one by one,
+        // then the search carries on from where it stopped.
+        let more = false;
+        do {
+          this.cutShort = false;
+          await this.search({ more }).catch((e) => this.log('Search error: ' + e.message));
+          more = true;
+          await this.scoreAndApply();
+        } while (this.running && this.cutShort);
         this.log(`Round done. Next search at ${new Date(roundEnd).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`);
         await this.wait(roundEnd);
       }
@@ -165,6 +165,35 @@ export class SiteAgent {
       this.onChange();
       if (untilOneReady && (await store.byStatus('cv_ready', this.source)).length) return;
     }
+  }
+
+  // Tailor and send one job at a time, so the first application goes out as soon as its CV is
+  // ready instead of after every job in the round is tailored. While one is being sent, the
+  // next job's CV is already being tailored (the job list's saves are queued, so this is safe).
+  async scoreAndApply() {
+    // "Review before applying": nothing is sent without the user, so just tailor the lot.
+    if (((await store.get('settings')) || {}).reviewBeforeApply) { await this.scorePending(); return this.applyReady(); }
+    const tried = new Set();
+    const tailorNext = async () => {
+      if (!this.running) return false;
+      // Only tailor what can still be sent today (+2 spare). The rest wait until tomorrow.
+      const left = Math.max(0, cfg.MAX_APPLICATIONS_PER_DAY - (await store.capUsed()));
+      if ((await store.readyBacklog()) >= left + 2) return false;
+      const job = (await store.byStatus('pending', this.source)).find((j) => !tried.has(j.jobId));
+      if (!job) return false;
+      tried.add(job.jobId);
+      await scoreJob(job, (m) => this.log(m)).catch((e) => this.log('Scoring error: ' + e.message));
+      this.onChange();
+      return true;
+    };
+    let ahead = tailorNext();
+    while (this.running) {
+      const more = await ahead;
+      ahead = more ? tailorNext() : null;
+      await this.applyReady();
+      if (!ahead) return;
+    }
+    if (ahead) await ahead.catch(() => {});
   }
 
   async applyReady() {

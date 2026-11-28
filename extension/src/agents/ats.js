@@ -103,7 +103,7 @@ async function formState(page) {
 export class AtsAgent extends SiteAgent {
   constructor(opts) { super({ ...opts, source: 'ats', label: 'Company sites' }); this.minWords = 60; this.lazyWindow = true; }
 
-  async search() {
+  async search({ more = false } = {}) {
     if (!(cfg.JOB_SEARCHES || []).length) { this.log('Add search terms on the Setup page to find jobs.'); return; }
     // Only the user's own region (the UK/USA/Canada switch), and only titles that fit their terms.
     const countries = [cfg.APPLICANT.country === 'United States' ? 'US' : cfg.APPLICANT.country === 'Canada' ? 'CA' : 'GB'];
@@ -114,11 +114,11 @@ export class AtsAgent extends SiteAgent {
     }
     const found = jobs.length;
     jobs = jobs.filter((j) => titleMatch.titleMatches(j.title, matchers)).slice(0, 50);
-    this.log(`${found} company-site job(s) in the feed, ${jobs.length} match your job titles.`);
+    if (!more) this.log(`${found} company-site job(s) in the feed, ${jobs.length} match your job titles.`);
     let fresh = 0;
     for (const job of jobs) if (!(await store.hasJob(job.jobId))) fresh++;
     // The feed gets new jobs every few hours, so a quick re-check often has nothing new.
-    if (jobs.length && !fresh) this.log('All of them were checked before. New jobs are added every few hours; more job titles find more.');
+    if (jobs.length && !fresh && !more) this.log('All of them were checked before. New jobs are added every few hours; more job titles find more.');
     const why = {}; let checked = 0, queued = 0;
     const skip = (r) => { why[r] = (why[r] || 0) + 1; };
     for (const job of jobs) {
@@ -137,8 +137,9 @@ export class AtsAgent extends SiteAgent {
       if (saved && saved.status === 'skipped') skip(String(saved.reason || 'other').toLowerCase());
       else if (saved && saved.status === 'pending') queued++;
       else if (!saved) skip('blocked title or company');
-      // First win: three queued is enough to get the first application out; the rest straight after.
-      if (this.firstWin && (await store.byStatus('pending', this.source)).length >= 3) { this.log('Sending one application first, then checking the rest.'); this.cutShort = true; break; }
+      // A few good jobs are enough to start sending: they are tailored and sent, then the
+      // search carries on from here (base.js start loop). 3 on the first pass, then 6 at a time.
+      if (queued >= (more ? 6 : 3)) { if (!more) this.log('Sending these first, then checking the rest.'); this.cutShort = true; break; }
       await sleep(800);
     }
     if (checked) {
