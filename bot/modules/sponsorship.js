@@ -136,4 +136,39 @@ async function offersSponsorship(description) {
   return verdict;
 }
 
-module.exports = { offersSponsorship, regexOffers, mentionsSponsorship, aiEnabled };
+// ── Employers on the UK sponsor register ────────────────────────────────────
+// Most adverts never mention sponsorship. When the job feed says the employer is on the Home
+// Office register of licensed sponsors (licensed_sponsor), the job can go through for a user
+// who needs sponsorship, unless the advert rules it out:
+//   - it says there is no sponsorship, or the candidate must already have the right to work;
+//   - it's a recruiter's advert ("our client"): the agency's licence doesn't cover the job;
+//   - the pay clearly can't meet the Skilled Worker minimum (an hourly rate, or a salary below
+//     the new-entrant rate of £33,400; the general rate is higher, so this is the lenient end).
+const RTW_ONLY = /\b(?:must|need to|needs to|required to|should|will need to)\s+(?:already\s+)?(?:have|hold|possess)\b[^.\n]{0,60}\bright to work\b|\bright to work in the uk\b[^.\n]{0,30}\b(?:required|essential|is a must|mandatory)\b|\bno\s+(?:visa\s+)?sponsorship\b|\b(?:unable|not able)\s+to\s+(?:offer|provide|sponsor)\b|\b(?:cannot|can'?t|do(?:es)?\s+not|will\s+not|won'?t)\s+(?:offer\s+|provide\s+)?(?:visa\s+)?sponsor|\bwithout\s+(?:the\s+need\s+for\s+)?(?:visa\s+)?sponsorship\b/i;
+const AGENCY = /\bour client\b|\bon behalf of (?:our|a|an) client\b|\brecruitment (?:agency|consultancy)\b|\bwe are recruiting (?:for|on behalf)\b/i;
+const MIN_SALARY = 33400;
+
+function deniesSponsorship(description) {
+  const t = String(description || '');
+  return RTW_ONLY.test(t) || (mentionsSponsorship(t) && !regexOffers(t));
+}
+
+// false when the advert's pay is clearly below what a Skilled Worker job must pay.
+function sponsorPayOk(description) {
+  const t = String(description || '').replace(/,/g, '');
+  if (/£\s?\d{1,2}(?:\.\d{1,2})?\s*(?:per hour|an hour|p\/?h\b|\/\s?h(?:ou)?r)/i.test(t)) return false;
+  const yearly = [...t.matchAll(/£\s?(\d{2,3})(?:k\b|(\d{3})\b)/gi)]
+    .map((m) => (m[2] ? Number(m[1] + m[2]) : Number(m[1]) * 1000))
+    .filter((n) => n >= 10000 && n <= 500000);
+  return !yearly.length || Math.max(...yearly) >= MIN_SALARY;
+}
+
+// For a job at a licensed sponsor: { ok, why } where why is the skip reason shown to the user.
+function licensedSponsorOk(description) {
+  if (deniesSponsorship(description)) return { ok: false, why: 'Advert says no visa sponsorship' };
+  if (AGENCY.test(String(description || ''))) return { ok: false, why: "Recruiter's advert, sponsorship unclear" };
+  if (!sponsorPayOk(description)) return { ok: false, why: 'Pay too low for a Skilled Worker visa' };
+  return { ok: true, why: '' };
+}
+
+module.exports = { offersSponsorship, regexOffers, mentionsSponsorship, aiEnabled, deniesSponsorship, sponsorPayOk, licensedSponsorOk };

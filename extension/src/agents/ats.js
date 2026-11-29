@@ -38,11 +38,12 @@ export async function feedJobs(country) {
   const terms = (cfg.JOB_SEARCHES || []).slice(0, 15).map((t) => String(t).trim()).filter(Boolean).join(',');
   const sites = ['breezy'];
   if (await chrome.permissions.contains({ origins: MANATAL_ORIGINS }).catch(() => false)) sites.push('manatal');
-  const url = `${BACKEND}/v1/jobs/candidates?country=${country}&limit=200&sites=${sites.join(',')}` + (terms ? `&terms=${encodeURIComponent(terms)}` : '');
+  // Needs visa sponsorship: jobs at employers on the UK sponsor register come first.
+  const url = `${BACKEND}/v1/jobs/candidates?country=${country}&limit=200&sites=${sites.join(',')}` + (terms ? `&terms=${encodeURIComponent(terms)}` : '') + (cfg.APPLICANT.seekSponsorship ? '&sponsor=1' : '');
   const data = await getJson(url, { headers: llm.headers() });
   return (data.jobs || [])
     .filter((j) => j && (j.auto_apply || j.assist) && j.apply_url)
-    .map((j) => ({ jobId: 'gh_' + String(j.id || '').split(':').pop(), title: j.title, company: j.company, url: j.apply_url, description: j.description || '', ats: j.source || 'greenhouse' }))
+    .map((j) => ({ jobId: 'gh_' + String(j.id || '').split(':').pop(), title: j.title, company: j.company, url: j.apply_url, description: j.description || '', ats: j.source || 'greenhouse', licensedSponsor: j.licensed_sponsor === true }))
     .filter((j) => j.jobId !== 'gh_');
 }
 

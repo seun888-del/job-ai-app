@@ -149,7 +149,13 @@ export class SiteAgent {
     // A site that states the work type (Wellfound's job cards) beats guessing from the text.
     const workType = details.workType || detectWorkType(details.description);
     if (!cfg.WORK_TYPE_PRIORITY.includes(workType)) return add({ status: 'skipped', reason: `Work type (${workType}) not wanted` });
-    if (cfg.APPLICANT.seekSponsorship && !(await sponsorship.offersSponsorship(details.description).catch(() => false))) return add({ status: 'skipped', reason: 'No sponsorship offered' });
+    if (cfg.APPLICANT.seekSponsorship && !(await sponsorship.offersSponsorship(details.description).catch(() => false))) {
+      // Most adverts never mention sponsorship. An employer on the UK sponsor register (the job
+      // feed's licensed_sponsor) can still go through unless the advert rules it out.
+      if (!details.licensedSponsor) return add({ status: 'skipped', reason: 'No sponsorship offered' });
+      const lic = sponsorship.licensedSponsorOk(details.description);
+      if (!lic.ok) return add({ status: 'skipped', reason: lic.why });
+    }
     if (!salary.isAcceptable(details.description, cfg.APPLICANT.salaryExpectation)) return add({ status: 'skipped', reason: 'Below your salary expectation' });
     const ok = await add({ ...details, workType, status: 'pending' });
     if (ok) { this.log(`Found: ${job.title} @ ${job.company}`); this.onChange(); }
