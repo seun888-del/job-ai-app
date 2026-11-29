@@ -246,7 +246,7 @@ export class AtsAgent extends SiteAgent {
     const r = await atsFiller.fillExternalForm(this.page, job, job.cvPath, ats, { submit: true });
     reportOutcome(job.url, r === true ? 'sent' : atsFiller.lastSubmitOutcome());
     if (r === true) return true;
-    const why = { captcha: 'The site asked for a human check.', email_code: 'The site wanted a code from your email.', validation: "It asked a question your details can't answer.", empty: "It asked a question your details can't answer.", unconfirmed: "Sent, but the site didn't confirm it. It won't be sent again." }[atsFiller.lastSubmitOutcome()] || "The form couldn't be finished.";
+    const why = { captcha: 'The site asked for a human check.', email_code: 'The site wanted a code from your email.', validation: "It asked a question your details can't answer.", empty: "It asked a question your details can't answer.", unconfirmed: "May not have gone through. The site didn't confirm it, so it won't be sent again." }[atsFiller.lastSubmitOutcome()] || "The form couldn't be finished.";
     const kind = { captcha: 'captcha', email_code: 'email_code', validation: 'question', empty: 'question', unconfirmed: 'unconfirmed' }[atsFiller.lastSubmitOutcome()] || 'form';
     // Unconfirmed sends are done; everything else stopped on a filled form worth keeping.
     return this.park(job, why, kind, { hold: kind !== 'unconfirmed' });

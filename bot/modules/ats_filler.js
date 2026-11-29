@@ -837,7 +837,9 @@ async function _trySubmit(page, ats) {
           await J(1500, 2200);
           const st = await page.evaluate(() => {
             const t = (document.body?.innerText || '').toLowerCase();
-            const success = /application (received|submitted)|thank you for applying|thanks for applying|successfully applied|we('| ha)ve received your|application complete/.test(t);
+            // Workable and others also say "Your application has been submitted", "was sent",
+            // "Thank you for your application" or "Application sent".
+            const success = /application (received|submitted|sent)|application (has been|was) (received|submitted|sent)|your application is in\b|thank you for (applying|your application)|thanks for (applying|your application)|successfully applied|successfully submitted|we('| ha)ve received your|application complete/.test(t);
             const validationError = /please select|please (fill|complete)|this field is required|is required\b|please provide|please enter/.test(t);
             // Recruitee shows only a spinner (no text) while sending: a busy, disabled or blank submit button is still submitting.
             const submitting = !!Array.from(document.querySelectorAll('button')).find(b => /submitting/i.test(b.innerText || ''))
