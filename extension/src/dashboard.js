@@ -17,7 +17,7 @@ import { WorkHubAgent, WORKHUB_ORIGINS } from './agents/workhub.js';
 import { connectGmail, disconnectGmail, sendGmail } from './lib/gmail.js';
 import { Page } from './driver/page.js';
 import { scoreJob, tailorPasted } from './agents/scorer.js';
-import { cvFromLinkedIn, LinkedInSignInNeeded } from './lib/linkedin_cv.js';
+import { cvFromLinkedIn, LinkedInSignInNeeded, withContact } from './lib/linkedin_cv.js';
 
 const { BACKEND, headers: apiHeaders, checkLicense, askAssistant, claimSetup, sendSetupCode } = require('./shims/llm.js');
 const { importTracText } = require('../../src/services/tracImporter');
@@ -918,6 +918,17 @@ async function linkedInCv(stSel, done, mode = 'replace') {
       chrome.tabs.create({ url: 'https://www.linkedin.com/login', active: true }).catch(() => {});
     } else setSt(stSel, err.message, true);
   }
+}
+// CVs made from LinkedIn get the user's phone, town and email once they save them.
+async function refreshLinkedInCvs() {
+  try {
+    const P = (await store.get('profile')) || {};
+    const list = await getCvs();
+    if (!list.some((c) => c && c.fromLinkedIn)) return;
+    const next = [];
+    for (const c of list) next.push(await withContact(c, { phone: P.phone, email: P.email, location: P.location }));
+    await saveCvs(next);
+  } catch (_) {}
 }
 // After a CV upload from the dashboard or Personal Details, land on Personal Details to check.
 const cvToPersonal = (msg) => navigate('personal').then(() => {
@@ -1956,6 +1967,7 @@ VIEWS.personal = async function renderPersonal() {
     out.yearsExperience = Number(out.yearsExperience) || 0;
     if (out.linkedin && !safeUrl(out.linkedin)) { setSt('#p-save-st', 'The LinkedIn link must start with https://', true); return; }
     await store.patch('profile', out); await loadConfig();
+    await refreshLinkedInCvs();
     setSt('#p-save-st', '✓ Saved.');
   });
 };
@@ -2750,6 +2762,7 @@ async function initOnboarding() {
         // No sponsorship needed means they can already work there.
         rightToWorkCountries: (sponsor ? rtw.filter((c) => c !== country) : [...new Set([country, ...rtw])]).join(', '),
       });
+      await refreshLinkedInCvs();
       await setRegion(region);
       const nhs = region === 'uk' && $('#wc-nhs').checked;
       const nhsSubmit = nhs && $('#wc-nhssub').checked;

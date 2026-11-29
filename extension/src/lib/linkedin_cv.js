@@ -121,6 +121,37 @@ ${p.skills}
 === CERTIFICATIONS ===
 ${p.certifications}`;
 
+// The PDF from the CV text, in the clean layout of tailored CVs (plain layout as a fallback).
+async function renderPdf(text) {
+  const path = '/jobai/linkedin_cv.pdf';
+  const name = text.split('\n')[0].trim();
+  try {
+    const cv = parseCV(text, { overrideName: name });
+    if (!cv.experience || !cv.experience.length) throw new Error('no jobs');
+    await writeStructuredPDF(cv, path, { overrideName: name });
+  } catch (_) { await writePDF(text, path); }
+  return toBase64(vfs.readFileSync(path));
+}
+
+// A CV made from LinkedIn has no phone number (LinkedIn rarely shows one), and setup asks for
+// the phone after the CV is made. When the user saves their details, put the current phone,
+// town and email in the CV's contact line and redraw the PDF. Uploaded CVs are never touched.
+export async function withContact(cv, { phone = '', email = '', location = '' } = {}) {
+  if (!cv || !cv.fromLinkedIn || !cv.text) return cv;
+  const contact = [location, phone, email].map((s) => String(s || '').trim()).filter(Boolean).join(' | ');
+  if (!contact) return cv;
+  const lines = cv.text.split('\n');
+  // Name is line 0, then maybe a headline, then the contact line (has @, a number or a |).
+  let i = lines.slice(1, 4).findIndex((l) => /@|\d{5,}|\|/.test(l));
+  if (i >= 0) { i += 1; if (lines[i].trim() === contact) return cv; lines[i] = contact; }
+  else {
+    const at = lines[1] && !/^[A-Z][A-Z &]+$/.test(lines[1].trim()) ? 2 : 1; // after the headline, if there is one
+    lines.splice(at, 0, contact);
+  }
+  const text = lines.join('\n');
+  return { ...cv, text, dataB64: await renderPdf(text) };
+}
+
 // Builds the CV. Returns { text, name, type, dataB64 } ready to save like an uploaded CV.
 export async function cvFromLinkedIn({ email = '', phone = '', location = '' } = {}, log = () => {}) {
   const p = await readProfile(log);
@@ -135,13 +166,6 @@ export async function cvFromLinkedIn({ email = '', phone = '', location = '' } =
     throw new Error('Your LinkedIn profile has no work experience to build a CV from. Add your jobs on LinkedIn, or upload a CV instead.');
   }
   // Same clean layout as tailored CVs (bold titles, company, dates), with nothing trimmed:
-  // this is the user's base CV. Plain layout only if the text can't be split into jobs.
-  const path = '/jobai/linkedin_cv.pdf';
-  const name = text.split('\n')[0].trim();
-  try {
-    const cv = parseCV(text, { overrideName: name });
-    if (!cv.experience || !cv.experience.length) throw new Error('no jobs');
-    await writeStructuredPDF(cv, path, { overrideName: name });
-  } catch (_) { await writePDF(text, path); }
-  return { text, name: 'CV from LinkedIn.pdf', type: 'application/pdf', dataB64: toBase64(vfs.readFileSync(path)) };
+  // this is the user's base CV.
+  return { text, name: 'CV from LinkedIn.pdf', type: 'application/pdf', dataB64: await renderPdf(text) };
 }
