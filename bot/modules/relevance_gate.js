@@ -45,6 +45,7 @@ DESCRIPTION: ${jd}
 
 Question: Is this job in the same occupation / professional field as AT LEAST ONE of the target job titles above?
 It does not need to match all of them. Judge the actual profession, NOT shared generic skills (communication, customer service, teamwork, documentation exist in every field and do NOT make two jobs the same occupation).
+The same word can name different professions: a security officer who patrols a site is NOT a cyber security analyst, a care worker is NOT customer care, a sales assistant in a shop is NOT a sales executive. Judge what the person would actually do day to day, and the level (an entry-level shift job is not the same occupation as a professional or senior role).
 
 Answer with EXACTLY one line, no other text:
 RELEVANT: YES

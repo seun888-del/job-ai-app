@@ -24,6 +24,8 @@ const SAME = [
   [/\bapplications\b/g, 'application'], [/\bsystems\b/g, 'system'],
   [/\b(nursing)\b/g, 'nurse'], [/\b(accounting|accounts)\b/g, 'accountant'],
   [/\b(despatch|dispatch|picker|packer|pick and pack|mhe|forklift|goods in|loader)\b/g, 'warehouse'],
+  // A security guard is a security officer.
+  [/\bsecurity guard\b/g, 'security officer'],
 ];
 const canon = (s) => SAME.reduce((t, [re, to]) => t.replace(re, to), ' ' + String(s || '').toLowerCase().replace(/[^a-z0-9+# ]+/g, ' ').replace(/\s+/g, ' ') + ' ');
 const words = (s) => canon(s).match(/[a-z0-9+#]{2,}/g) || [];
@@ -35,7 +37,9 @@ const SOFTWARE = / (backend|frontend|fullstack|android|ios|mobile|web|java|javas
 // Business Analyst" or "IT Development Director", nor "Systems Support Engineer" an "HVAC
 // Systems Sales Representative". When every key word is one of these, the title must also have
 // one of the term's job words (support, technician, manager...).
-const WEAK = new Set(('it ict information technology systems system operations operational technical tech business digital data application applications enterprise solutions services service infrastructure').split(' '));
+// "Security" names two professions (cyber security, and guarding sites), so on its own it never
+// decides: "Security Analyst" must not find a "Security Officer" guard job.
+const WEAK = new Set(('it ict information technology systems system operations operational technical tech business digital data application applications enterprise solutions services service infrastructure security').split(' '));
 const JOB_WORDS = new Set([...ROLE_NOUNS, ...('manager director lead head architect developer coordinator officer specialist').split(' ')]);
 // A help/service desk job is a support job.
 const SUPPORT_LIKE = ['support', 'desk', 'helpdesk'];

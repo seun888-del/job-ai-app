@@ -16,6 +16,14 @@ const CASES = [
   ['Systems Support Engineer', 'heating, ventilation and air conditioning (HVAC) systems sales representative', false],
   ['Systems Support Engineer', 'alarm systems installer', false], ['IT Operations Specialist', 'information systems manager', false],
   ['IT Manager', 'IT Manager', true], ['IT Manager', 'IT Business Analyst', false],
+  // Security: cyber security and guarding are different jobs
+  ['Security Analyst', 'Security Officer', false], ['Security Engineer', 'Security Officer', false],
+  ['Security Operations Analyst', 'Security Officer', false], ['SOC Analyst', 'Security Officer', false],
+  ['Security Analyst', 'Cyber Security Analyst', true], ['Security Analyst', 'Information Security Analyst', true],
+  ['Security Operations Analyst', 'Security Operations Analyst- UK', true], ['Security Engineer', 'Cloud Security Engineer', true],
+  ['Security Officer', 'Security Guard', true], ['Security Officer', 'Retail Security Officer', true],
+  ['Security Guard', 'Security Officer', true], ['Security Officer', 'Information Security Analyst', false],
+  ['Cyber Security Analyst', 'Security Officer', false],
   // Software and data
   ['Software Developer', 'Senior Backend Developer', true], ['Software Developer', 'software programmer', true],
   ['Data Analyst', 'Senior Data Analyst', true], ['Data Analyst', 'Data Entry Clerk', false], ['Business Analyst', 'IT Business Analyst', true],
