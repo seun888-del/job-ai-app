@@ -17,6 +17,7 @@ import { WorkHubAgent, WORKHUB_ORIGINS } from './agents/workhub.js';
 import { connectGmail, disconnectGmail, sendGmail } from './lib/gmail.js';
 import { Page } from './driver/page.js';
 import { scoreJob, tailorPasted } from './agents/scorer.js';
+import { cvFromLinkedIn, LinkedInSignInNeeded } from './lib/linkedin_cv.js';
 
 const { BACKEND, headers: apiHeaders, checkLicense, askAssistant, claimSetup, sendSetupCode } = require('./shims/llm.js');
 const { importTracText } = require('../../src/services/tracImporter');
@@ -891,6 +892,32 @@ function pickCv(stSel, done, mode, label) {
     } catch (err) { setSt(stSel, err.message, true); }
   });
   input.click();
+}
+// "No CV? Build one from my LinkedIn": reads the user's own LinkedIn profile (they're signed in
+// to it in this Chrome) and makes a CV from it, then carries on exactly like an upload.
+async function linkedInCv(stSel, done, mode = 'replace') {
+  setSt(stSel, 'Building your CV from your LinkedIn profile. This takes about a minute…');
+  try {
+    const P = (await store.get('profile')) || {};
+    const c = await cvFromLinkedIn({ email: P.email, phone: P.phone, location: P.location }, (m) => setSt(stSel, m));
+    const list = await getCvs();
+    const oldRoles = mode === 'add' ? [] : ((list[0] && list[0].roles) || []);
+    const entry = { id: 'cv' + Date.now(), label: mode === 'add' && list.length ? 'CV from LinkedIn' : 'Main CV', ...c, fromLinkedIn: true };
+    if (mode === 'add') list.push(entry); else list[0] = { ...entry, label: (list[0] && list[0].label) || entry.label };
+    await saveCvs(list);
+    checkSteps();
+    let msg = 'Your CV is built from your LinkedIn profile.';
+    try {
+      const r = await fillFromCv(c.text, entry.id, { lead: mode !== 'add' || list.length === 1, oldRoles });
+      if (r.filled.length) msg += ` Filled in: ${r.filled.join(', ')}.`;
+    } catch (_) {}
+    done(msg + ' You can view it on the CVs page.');
+  } catch (err) {
+    if (err instanceof LinkedInSignInNeeded) {
+      setSt(stSel, 'Sign in to LinkedIn in the tab we just opened, then press the LinkedIn button again.', true);
+      chrome.tabs.create({ url: 'https://www.linkedin.com/login', active: true }).catch(() => {});
+    } else setSt(stSel, err.message, true);
+  }
 }
 // After a CV upload from the dashboard or Personal Details, land on Personal Details to check.
 const cvToPersonal = (msg) => navigate('personal').then(() => {
@@ -1951,14 +1978,15 @@ VIEWS.cvs = async function renderCVs() {
       ${(cv.keywords || []).length ? `<div class="cv-card-section"><strong>Extracted keywords</strong>
         <div class="tag-list">${cv.keywords.map((k) => `<div class="tag">${esc(k)}</div>`).join('')}</div></div>` : ''}
       ${!cv.roles ? '<p class="muted" style="margin-top:12px">Replace this CV to see the job titles it fits.</p>' : ''}
-    </div>`).join('') || '<div class="card"><div class="empty-state">No CVs added yet. Add a Word document (.docx) for the best results.</div></div>'}
+    </div>`).join('') || '<div class="card"><div class="empty-state">No CVs added yet. Add a Word document (.docx) for the best results. No CV? Make one from your LinkedIn below.</div></div>'}
     <div class="card"><h3>${cvs.length ? 'Add another CV' : 'Add a CV'}</h3>
       <p class="muted" style="margin-top:0">Word (.docx) is read most accurately. PDF also works.</p>
       <div class="field" style="max-width:420px"><label>Label for this CV</label><input id="cv-label" placeholder="e.g. IT Support &amp; Service Desk"></div>
-      <div class="ext-inline"><button class="primary" id="cv-pick">Choose file and add</button><span class="status-msg" id="cv-st"></span></div></div>`;
+      <div class="ext-inline"><button class="primary" id="cv-pick">Choose file and add</button><button class="secondary" id="cv-li">No CV? Make one from LinkedIn</button><span class="status-msg" id="cv-st"></span></div></div>`;
   const again = (msg) => VIEWS.cvs().then(() => setSt('#cv-st', msg));
   $('#cv-pick').addEventListener('click', () => pickCv('#cv-st', again, cvs.length ? 'add' : 'replace', $('#cv-label').value));
   $('.cv-replace')?.addEventListener('click', () => pickCv('#cv-st', again, 'replace'));
+  $('#cv-li').addEventListener('click', () => linkedInCv('#cv-st', again, cvs.length ? 'add' : 'replace'));
   $$('.cv-remove').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm('Remove this CV from Job-AI?')) return;
     const list = await getCvs(); const [gone] = list.splice(Number(b.dataset.i), 1); await saveCvs(list);
@@ -2537,6 +2565,9 @@ async function initOnboarding() {
         <strong style="display:block;margin-top:4px">Add your CV</strong>
         <span style="display:block;font-size:13.5px;color:var(--text-muted,#4a453b);margin:4px 0 10px">We read it to fill in your details and find jobs that fit you. PDF or Word.</span>
         <button class="primary" id="w-cv" style="width:100%">Choose my CV</button>
+        <div style="display:flex;align-items:center;gap:10px;margin:12px 0 10px;font-size:12.5px;color:var(--text-muted,#4a453b)"><span style="flex:1;height:1px;background:var(--border,#e6e1d6)"></span>Don't have a CV?<span style="flex:1;height:1px;background:var(--border,#e6e1d6)"></span></div>
+        <button class="secondary" id="w-li" style="width:100%">Make my CV from LinkedIn</button>
+        <span style="display:block;font-size:12.5px;color:var(--text-muted,#4a453b);margin-top:6px">No CV needed. Job-AI writes one from your LinkedIn profile, using only what's on it. Nothing is posted to LinkedIn.</span>
       </div>
       <div id="ws-check" hidden>
         <strong style="display:block;margin-top:4px">Check these and you're done</strong>
@@ -2754,6 +2785,7 @@ async function initOnboarding() {
     $('#w-go').addEventListener('click', go);
     $('#w-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
     $('#w-cv').addEventListener('click', () => pickCv('#w-st', () => showCheck()));
+    $('#w-li').addEventListener('click', () => linkedInCv('#w-st', (msg) => { showCheck(); setSt('#w-st', '✓ ' + msg); }));
     $('#w-done').addEventListener('click', finish);
     // Came from the setup quiz? That page already emailed a code and marks its tab #code-sent,
     // so skip the email step and ask for the code straight away.
