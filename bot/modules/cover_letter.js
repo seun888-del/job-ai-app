@@ -63,24 +63,21 @@ SILENT PRE-WORK (do not output):
 3. What does the JD reveal about the day-to-day work (a challenge they mention, a team they describe, a tool they emphasise)?
 
 ─────────────────────────────────────────────
-OUTPUT — 4 paragraphs, no headings, no labels, no sign-off, no "Dear Hiring Manager":
+OUTPUT — 3 short paragraphs, no headings, no labels, no sign-off, no "Dear Hiring Manager":
 
 PARAGRAPH 1 — OPENING (2 sentences):
 Sentence 1: say plainly which role the candidate is applying for, and at which company if the advert names one, in the form "I'm applying for the [job title] role at [company]." No flattery or praise of the company.
 Sentence 2: the candidate's most relevant strength for the role's #1 requirement, as a full sentence starting with "I", in the form "I have [N] years of [field] experience, most recently [what they do now]." Do not tie the candidate to any tool or skill here that the CV does not show.
 
-PARAGRAPH 2 — MATCH (3 sentences):
-Take the 3 most important JD requirements THAT THE CV GIVES EVIDENCE FOR (skip any the CV does not show, even if the JD calls them essential). For each, write one plain sentence about what the candidate has actually done that covers it, the way a person would say it ("I manage user access in Active Directory every day"). Never use the formula "Your need for X is matched by my Y" or "Your requirement for X is met by". No vague claims.
+PARAGRAPH 2 — EVIDENCE (2 or 3 sentences):
+Take the 2 most important JD requirements THAT THE CV GIVES EVIDENCE FOR (skip any the CV does not show, even if the JD calls them essential). For each, write one plain sentence about what the candidate has actually done that covers it, the way a person would say it. If the CV gives a concrete result with a number for this kind of work, use it once here. Never write "This proves" or "This demonstrates".
 
-PARAGRAPH 3 — EVIDENCE (2 sentences):
-State one concrete, quantified achievement from the CV that was NOT already used in paragraph 1. Then say in one modest sentence what it would mean for this role. Never write "This proves" or "This demonstrates".
-
-PARAGRAPH 4 — CLOSE (1 sentence only):
-Genuine, specific enthusiasm for this role. End with a clear ask for the interview.
+PARAGRAPH 3 — CLOSE (1 sentence only):
+A plain, specific line about wanting this role, ending with a clear ask for the interview.
 
 ─────────────────────────────────────────────
 HARD RULES:
-- 230 words maximum total
+- 150 words maximum total. Short and specific gets read; a long letter that repeats the CV gets skipped
 - Never use em dashes (—) or en dashes (–) anywhere. Use commas or full stops instead; for a range write "to". They read as AI-written.
 - After the opening sentence, every sentence must be specific to THIS job. Cut anything that could appear in any other cover letter
 - BANNED openers: "I am writing to", "I am interested in", "As a", "I am excited to", "I am passionate"
@@ -89,13 +86,14 @@ HARD RULES:
 - Only name tools, systems, software, qualifications, certificates and licences that the CV itself names. If the JD asks for one the CV does not name, leave it out completely: do not claim it, imply it, or say the candidate is "familiar with" or "comfortable with" it
 - Do NOT invent experience not in the CV. Only give years of experience as the candidate's total; never claim a number of years with one tool, system or industry unless the CV states it
 - Use each achievement or number once only; never repeat the same one
+- Every number must describe exactly what the CV says it measures, for the same work: "92% satisfaction" stays a satisfaction score, never a resolution rate, a target or a different task. Keep the number as the CV writes it: "60+" may become "over 60", never a range such as "60 to 70"
 - Write like a confident person, not a sales script. No praise of the company or its mission. BANNED phrases: "aligns perfectly", "directly aligns", "perfect fit", "precise fit", "is matched by", "is met by", "This proves", "This demonstrates", "your directive", "I am drawn to", "addresses the core"
 - Plain everyday English. Every sentence starts with a capital letter
 - Do NOT mention salary
-- Return ONLY the 4 paragraph body — nothing else`;
+- Return ONLY the 3 paragraph body — nothing else`;
 
   try {
-    // 230 words at most is about 320 tokens; 900 leaves room without reserving 4096.
+    // 150 words at most is about 210 tokens; 900 leaves room without reserving 4096.
     let letter = fixSentenceCaps(sanitizeDashes(String(await llmChat(prompt, undefined, { maxTokens: 900 }) || '').trim()));
     const bad = claimsMissing(letter, missing);
     if (letter && bad.length) {

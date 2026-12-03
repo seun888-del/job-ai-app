@@ -1207,6 +1207,7 @@ VIEWS.dashboard = async function renderDashboardView() {
         <h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">${needs.length} NHS applications need one more answer from you</h3>
         <p class="card-hint" style="margin:0 0 12px">Job-AI filled in everything it could and saved each one as a draft on Trac. ${topMiss.length ? `Most of them still need: <strong>${esc(topMiss.join(', '))}</strong>. ` : ''}${submitOn.trac ? 'Add the missing answers once and Job-AI finishes and submits them.' : 'Add the missing answers once and Job-AI finishes them. Then you press Submit.'}</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="primary" id="do-fix" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Add the missing answers</button><button class="secondary" id="do-show" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Open the first one on Trac</button><button class="secondary" id="do-list" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">See them all</button><button class="welcome-skip-link" id="do-no">Later</button></div></div>` : ''}
+      <div id="checkin-slot"></div>
       ${filterHintHtml(fh)}
       ${fewJobs ? `<div class="card few-jobs-card" id="few-jobs"><div class="fj-top"><div><strong>Only ${foundWeek} job${foundWeek === 1 ? '' : 's'} found this week</strong><span>Add a few related titles and Job-AI can find far more to apply for.</span></div><button class="welcome-skip-link" id="fj-no">Not now</button></div>
         <div class="fj-chips" id="fj-chips"><span class="fj-load">Finding related titles…</span></div>
@@ -1347,6 +1348,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     if (setupDone.search && !$('.welcome-overlay')) regionSitesPrompt(region, { newOnly: true });
     $('#dash-tailor')?.addEventListener('click', () => navigate('tailor'));
     $('#jump-agents')?.addEventListener('click', () => jumpTo($('#dash-agents')));
+    if (license && license.key && !(Date.parse(settings.checkinSnoozeUntil || 0) > Date.now())) fillCheckin(license.key);
     if (fewJobs) {
       wireRelatedTitles($('#fj-chips'), $('#fj-add'), profile, region, async () => { await store.patch('settings', { fewJobsSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString() }); VIEWS.dashboard(); });
       $('#fj-wide')?.addEventListener('click', async () => { await store.patch('profile', { matchLevel: 'wide', minScore: null }); setSt('#fj-st', 'Wider match is on.'); $('#fj-wide').remove(); });
@@ -1489,6 +1491,38 @@ VIEWS.dashboard = async function renderDashboardView() {
   } finally { dashBusy = false; if (dashAgain && current === 'dashboard') { dashAgain = false; renderDashboardView(); } else dashAgain = false; }
 };
 function renderDashboard() { return VIEWS.dashboard(); }
+
+// "Heard back yet?": applications sent 7 to 45 days ago with no answer yet, from any device (the
+// server keeps the list, see appliedEmail.checkinDue). Asked at most hourly; answers help Job-AI
+// learn which CVs get interviews. Drawn after the dashboard, so it never slows it down.
+let checkinCache = null;
+async function fillCheckin(key) {
+  try {
+    if (!checkinCache || checkinCache.key !== key || Date.now() - checkinCache.at > 3600e3) {
+      const r = await fetch(`${BACKEND}/v1/jobs/checkin`, { headers: apiHeaders(key), signal: AbortSignal.timeout(8000) });
+      checkinCache = { key, at: Date.now(), due: r.ok ? ((await r.json()).due || []) : [] };
+    }
+  } catch (_) { return; }
+  const slot = $('#checkin-slot');
+  const due = checkinCache.due;
+  if (!slot || !due.length) return;
+  slot.innerHTML = `<div class="card few-jobs-card" id="checkin"><div class="fj-top"><div><strong>Heard back yet?</strong><span>Tell us how these went. It helps Job-AI write CVs that get more interviews.</span></div><button class="welcome-skip-link" id="ck-later">Not now</button></div>
+    ${due.map((a) => `<div class="ck-row" data-k="${esc(a.k)}" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:12px">
+      <div><strong>${esc(a.company || 'Employer')}</strong> <small style="color:var(--text-muted)">${esc(String(a.title || '').split('\n')[0])}</small></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">${[['interview', 'Interview'], ['rejected', 'Rejected'], ['no_reply', 'Nothing yet']].map(([o, t]) => `<button class="secondary ck-a" data-o="${o}" style="margin:0;padding:6px 12px;font-size:13px;height:auto">${t}</button>`).join('')}</div></div>`).join('')}</div>`;
+  slot.querySelector('#ck-later').addEventListener('click', async () => { await store.patch('settings', { checkinSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString() }); slot.innerHTML = ''; });
+  slot.addEventListener('click', async (e) => {
+    const b = e.target.closest('.ck-a'); if (!b) return;
+    const row = b.closest('.ck-row'), k = row.dataset.k;
+    b.disabled = true;
+    try {
+      await fetch(`${BACKEND}/v1/jobs/checkin`, { method: 'POST', headers: { ...apiHeaders(key), 'Content-Type': 'application/json' }, body: JSON.stringify({ k, outcome: b.dataset.o }), signal: AbortSignal.timeout(8000) });
+      checkinCache.due = checkinCache.due.filter((a) => a.k !== k);
+      row.remove();
+      if (!checkinCache.due.length) slot.innerHTML = '';
+    } catch (_) { b.disabled = false; }
+  });
+}
 
 // ── Recent activity: the tailored CV and cover letter behind each application (same as the app) ──
 const RECENT = ['applied', 'apply_failed', 'ready', 'ready_to_submit', 'cv_ready', 'applying'];

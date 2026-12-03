@@ -131,6 +131,21 @@ function headlineFromJobTitle(jobTitle, fallback) {
   return t.length >= 3 && t.split(/\s+/).length <= 8 ? t : fallback;
 }
 
+// The headline never claims a level the CV doesn't show: "Senior IT Support Engineer" on the CV of
+// someone who has only been an IT Support Technician reads as a claim to a recruiter. When the
+// advert's title has a level word (Senior, Lead, Manager, Head...) that none of the person's own
+// job titles has, the headline is their own latest job title instead.
+const LEVEL_WORDS = /\b(senior|snr|sr|lead|principal|head|chief|director|manager|supervisor|team leader|vp|vice president)\b/gi;
+function honestHeadline(headline, cv) {
+  const levels = [...new Set((String(headline || '').match(LEVEL_WORDS) || []).map((w) => w.toLowerCase()))];
+  if (!levels.length) return headline;
+  const held = [cv.subtitle, ...((cv.experience || []).map((e) => e.title))].map((t) => String(t || '').toLowerCase()).join(' | ');
+  if (levels.every((l) => new RegExp('\\b' + l + '\\b').test(held))) return headline;
+  const own = String(((cv.experience || [])[0] || {}).title || cv.subtitle || '').replace(/\s*[([].*?[)\]]\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
+  if (own.length >= 3 && own.split(/\s+/).length <= 8) return own;
+  return String(headline).replace(LEVEL_WORDS, ' ').replace(/\s{2,}/g, ' ').trim() || headline;
+}
+
 // ── House style ─────────────────────────────────────────────────────────────
 // One consistent style across original and reworded lines, so the CV never reads as
 // half machine-written: capital first letter, no full stop at the end, UK spelling for UK users.
@@ -607,7 +622,7 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
 
   const uk = opts.uk !== false;
   const style = (t) => {
-    out.subtitle = headlineFromJobTitle(jobTitle, cv.subtitle);
+    out.subtitle = honestHeadline(headlineFromJobTitle(jobTitle, cv.subtitle), cv);
     out.profile = out.profile ? houseStyle(out.profile, uk) + '.' : out.profile;
     // Core strengths: the 4 that fit the advert best.
     out.strengths = rankBullets(out.strengths, jdKeywordSet(focusJD(jdText, 3000)), 0).slice(0, 4).map((s) => houseStyle(s, uk));
@@ -677,4 +692,4 @@ function structuredText(t) {
   ].filter(Boolean).join('\n');
 }
 
-module.exports = { tailorStructured, structuredText, _test: { relevantFirst, borrowedAdvertWords, matchCVCapitals, houseStyle, headlineFromJobTitle, unsafeRewrite, rankBullets, introducesNewFacts, isWeavable, significantTokens, originalIndex, midSentenceNames, hasPhrase, CLAIM_PHRASES } };
+module.exports = { honestHeadline, tailorStructured, structuredText, _test: { relevantFirst, borrowedAdvertWords, matchCVCapitals, houseStyle, headlineFromJobTitle, unsafeRewrite, rankBullets, introducesNewFacts, isWeavable, significantTokens, originalIndex, midSentenceNames, hasPhrase, CLAIM_PHRASES } };

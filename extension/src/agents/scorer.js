@@ -98,8 +98,12 @@ export async function scoreJob(job, log) {
     if (fit.pass && score < BOOST_TARGET && (r.missingKeywords || []).length) { text = boostCVText(raw, r.missingKeywords); score = cvScorer.rescoreCV(text, r.allKeywords).score; }
     if (!best || (fit.pass && !best.fit.pass) || (fit.pass === best.fit.pass && score > best.score)) best = { cv: c, raw, cvText: text, score, fit, missing: r.missingKeywords || [], all: r.allKeywords || [] };
   }
-  const cv = best.cv, raw = best.raw, cvText0 = best.cvText, missing = best.missing;
-  let score = best.score, cvText = cvText0;
+  // best.cvText has the advert's missing keywords added as "Additional Skills" (boostCVText): that
+  // padded text is only for the match score. Everything that goes to an employer (the full-text
+  // CV below, and the CV text screening answers are written from) uses the person's real CV.
+  const cv = best.cv, raw = best.raw, missing = best.missing;
+  let score = best.score;
+  const cvText = raw;
   if (!best.fit.pass) {
     await store.updateJob(job.jobId, { status: 'skipped', cvScore: score, reason: `Not a close enough match (${best.fit.reason})` });
     log(`Skipped: ${jobTitle} (not a close enough match, ${best.fit.reason})`); return;
@@ -136,6 +140,8 @@ export async function scoreJob(job, log) {
   if (!rendered) {
     try { await writePDF(cvText, paths.saved, pdfOpts); }
     catch (e) { await store.updateJob(job.jobId, { status: 'skipped', reason: 'CV could not be created' }); return; }
+    // The match of the CV actually sent (the real one), so the minimum-match check below applies here too.
+    if (best.all.length) { score = cvScorer.rescoreCV(cvText, best.all).score; rescored = true; }
   }
 
   // Too weak even after tailoring: skip it rather than spend an application on it.
