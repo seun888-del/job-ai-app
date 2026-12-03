@@ -58,6 +58,8 @@ export async function updateJob(jobId, fields) {
   // Newly applied: the backend emails the user a receipt (same as the app). Fire and forget.
   if (applied && applied.title) {
     fetch(`${llm.BACKEND}/v1/jobs/applied`, { method: 'POST', headers: { ...llm.headers(), 'Content-Type': 'application/json' }, body: JSON.stringify(applied), signal: AbortSignal.timeout(15000) }).catch(() => {});
+    // Time-to-first/fifth-application beacon (dashboard.js), sent the moment it happens.
+    if (globalThis.__jobaiApplied) globalThis.__jobaiApplied();
   }
   return r;
 }

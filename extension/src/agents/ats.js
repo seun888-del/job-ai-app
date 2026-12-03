@@ -114,7 +114,11 @@ export class AtsAgent extends SiteAgent {
       try { jobs = jobs.concat(await feedJobs(c)); } catch (e) { this.log(`Jobs feed unavailable (${e.message}).`); }
     }
     const found = jobs.length;
-    jobs = jobs.filter((j) => titleMatch.titleMatches(j.title, matchers)).slice(0, 50);
+    jobs = jobs.filter((j) => titleMatch.titleMatches(j.title, matchers));
+    // Quick results first: jobs that send straight to the employer (no form page to load, no
+    // human check) are checked before the rest, so the first application goes out in minutes.
+    const direct = (j) => !!(httpSubmit.httpSubmitterFor(atsFiller.detectATS(j.url)) || httpSubmit.httpSubmitterFor(j.ats));
+    jobs = jobs.filter(direct).concat(jobs.filter((j) => !direct(j))).slice(0, 50);
     if (!more) this.log(`${found} company-site job(s) in the feed, ${jobs.length} match your job titles.`);
     let fresh = 0;
     for (const job of jobs) if (!(await store.hasJob(job.jobId))) fresh++;
@@ -138,9 +142,10 @@ export class AtsAgent extends SiteAgent {
       if (saved && saved.status === 'skipped') skip(String(saved.reason || 'other').toLowerCase());
       else if (saved && saved.status === 'pending') queued++;
       else if (!saved) skip('blocked title or company');
-      // A few good jobs are enough to start sending: they are tailored and sent, then the
-      // search carries on from here (base.js start loop). 3 on the first pass, then 6 at a time.
-      if (queued >= (more ? 6 : 3)) { if (!more) this.log('Sending these first, then checking the rest.'); this.cutShort = true; break; }
+      // Send as soon as there is something to send: the first good job goes out on its own (the
+      // user sees a result in minutes), then the search carries on from here (base.js start
+      // loop) 6 at a time.
+      if (queued >= (more ? 6 : 1)) { if (!more) this.log('Sending this one first, then checking the rest.'); this.cutShort = true; break; }
       await sleep(800);
     }
     if (checked) {
@@ -207,6 +212,13 @@ export class AtsAgent extends SiteAgent {
       this.page = null;
       return page.tabId;
     } catch (_) { return null; }
+  }
+
+  // Jobs sent over HTTP (Recruitee) open no page and go to a different employer each time,
+  // so the next one can go after a short pause instead of the 8 to 15 seconds a form needs.
+  pauseAfter(job) {
+    const direct = httpSubmit.httpSubmitterFor(atsFiller.detectATS(job.url)) || httpSubmit.httpSubmitterFor(job.ats);
+    return direct ? 1500 + Math.random() * 1000 : super.pauseAfter(job);
   }
 
   async apply(job) {

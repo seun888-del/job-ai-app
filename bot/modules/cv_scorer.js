@@ -126,7 +126,9 @@ ${opts.federal ? `\n\nThis text is a U.S. federal "specialized experience" state
 JOB DESCRIPTION:
 ${focusJD(jdText, 3000)}`;
 
-  const response = await llmChat(prompt);
+  // 10 to 20 JSON items: about 450 tokens, up to ~1300 for a long technical advert (measured).
+  // 2000 leaves room without reserving the default 4096.
+  const response = await llmChat(prompt, undefined, { maxTokens: 2000 });
 
   // Pull the first JSON array out of the response (greedy so nested objects survive)
   const jsonMatch = response.match(/\[[\s\S]*\]/);

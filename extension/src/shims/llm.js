@@ -11,11 +11,13 @@ function headers(k = key()) {
   return h;
 }
 
-async function hostedChat(prompt, timeoutMs) {
+// opts.maxTokens: a short reply (a yes/no, a keyword list) asks for a small cap. The AI
+// account's per-minute limit counts part of the cap, so short calls leave room for more calls.
+async function hostedChat(prompt, timeoutMs, opts = {}) {
   const res = await fetch(`${BACKEND}/v1/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers() },
-    body: JSON.stringify({ prompt }),
+    body: JSON.stringify(opts.maxTokens ? { prompt, max_tokens: opts.maxTokens } : { prompt }),
     signal: AbortSignal.timeout(Math.min(timeoutMs || 60000, 60000)),
   });
   if (res.ok) { const data = await res.json(); return String(data.content || '').trim(); }
@@ -25,18 +27,18 @@ async function hostedChat(prompt, timeoutMs) {
 // One AI request at a time across every agent: the AI account has a per-minute limit, and
 // several agents firing at once is what trips it.
 let chain = Promise.resolve();
-function llmChat(prompt, timeoutMs = 60000) {
-  const run = chain.then(() => llmChatNow(prompt, timeoutMs));
+function llmChat(prompt, timeoutMs = 60000, opts = {}) {
+  const run = chain.then(() => llmChatNow(prompt, timeoutMs, opts));
   chain = run.catch(() => {});
   return run;
 }
 
-async function llmChatNow(prompt, timeoutMs = 60000) {
+async function llmChatNow(prompt, timeoutMs = 60000, opts = {}) {
   if (!key()) throw new Error('AI requires an active licence.');
   // The AI account has a per-minute limit: when busy, wait for it to roll over and retry.
   const waits = [20000, 40000];
   for (let attempt = 0; ; attempt++) {
-    try { return await hostedChat(prompt, timeoutMs); } catch (err) {
+    try { return await hostedChat(prompt, timeoutMs, opts); } catch (err) {
       const retryable = /HTTP (429|500|502|503|504)|timeout|aborted|Failed to fetch|network/i.test(String(err && err.message));
       if (!retryable || attempt >= waits.length) throw err;
       await new Promise((r) => setTimeout(r, waits[attempt]));

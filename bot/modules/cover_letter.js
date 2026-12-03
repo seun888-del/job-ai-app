@@ -95,11 +95,12 @@ HARD RULES:
 - Return ONLY the 4 paragraph body — nothing else`;
 
   try {
-    let letter = fixSentenceCaps(sanitizeDashes(String(await llmChat(prompt) || '').trim()));
+    // 230 words at most is about 320 tokens; 900 leaves room without reserving 4096.
+    let letter = fixSentenceCaps(sanitizeDashes(String(await llmChat(prompt, undefined, { maxTokens: 900 }) || '').trim()));
     const bad = claimsMissing(letter, missing);
     if (letter && bad.length) {
       console.log(`  [CoverLetter] Mentions ${bad.join(', ')} (not on the CV), rewriting`);
-      const again = fixSentenceCaps(sanitizeDashes(String(await llmChat(prompt + `\n- The candidate's CV does NOT show: ${bad.join(', ')}. Do not mention any of these at all.`) || '').trim()));
+      const again = fixSentenceCaps(sanitizeDashes(String(await llmChat(prompt + `\n- The candidate's CV does NOT show: ${bad.join(', ')}. Do not mention any of these at all.`, undefined, { maxTokens: 900 }) || '').trim()));
       if (again && claimsMissing(again, missing).length < bad.length) letter = again;
     }
     return letter || null;

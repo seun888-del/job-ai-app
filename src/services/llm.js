@@ -189,7 +189,8 @@ async function hostedAvailable() {
   return false;
 }
 
-async function hostedChat(prompt, timeoutMs) {
+// opts.maxTokens: small cap for short replies (the AI account's per-minute limit counts it).
+async function hostedChat(prompt, timeoutMs, opts = {}) {
   const res = await fetch(`${backendUrl()}/v1/chat`, {
     method:  'POST',
     headers: {
@@ -197,7 +198,7 @@ async function hostedChat(prompt, timeoutMs) {
       'Authorization': `Bearer ${licenseKey()}`,
       ...(process.env.JOBBOT_MACHINE_ID ? { 'X-Machine-Id': process.env.JOBBOT_MACHINE_ID } : {}),
     },
-    body:   JSON.stringify({ prompt }),
+    body:   JSON.stringify(opts.maxTokens ? { prompt, max_tokens: opts.maxTokens } : { prompt }),
     signal: AbortSignal.timeout(Math.min(timeoutMs, 60000)),
   });
   if (res.ok) {
@@ -222,7 +223,7 @@ async function llmAvailable() {
   return false;
 }
 
-async function llmChat(prompt, timeoutMs = 300000) {
+async function llmChat(prompt, timeoutMs = 300000, opts = {}) {
   // ── Always route through the licensed backend when a license is present ────
   // Never fall back to Ollama / a user's own key: every user must get the same
   // inbuilt-Groq output, and a revoked/expired/over-limit license must lose AI
@@ -234,7 +235,7 @@ async function llmChat(prompt, timeoutMs = 300000) {
     // or a call times out, wait for the minute to roll over and try again instead of failing.
     const waits = [20000, 40000];
     for (let attempt = 0; ; attempt++) {
-      try { return await hostedChat(prompt, timeoutMs); }
+      try { return await hostedChat(prompt, timeoutMs, opts); }
       catch (err) {
         const retryable = /HTTP (429|500|502|503|504)|timeout|aborted|fetch failed|ECONNRESET/i.test(String(err && err.message));
         if (!retryable || attempt >= waits.length) throw err;

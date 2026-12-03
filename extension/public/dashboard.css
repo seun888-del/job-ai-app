@@ -56,25 +56,10 @@ main { min-width: 0; }
 /* Tailor tab: buttons in one row line up (primary and secondary have different top margins). */
 .tl-actions button { margin: 0; }
 
-/* ── 2026-11 look, same as tryjobai.com: pale lavender, burnt orange, Bricolage Grotesque + DM Sans ──
-   Overrides app.css tokens here so the old desktop app keeps its own look. */
-@font-face { font-family: 'Bricolage'; src: url('fonts/bricolage-var.woff2') format('woff2'); font-weight: 600 800; font-display: swap; }
-@font-face { font-family: 'DM Sans'; src: url('fonts/dmsans-var.woff2') format('woff2'); font-weight: 400 700; font-display: swap; }
-:root {
-  --bg: #F7F6FF; --surface: #FFFFFF; --surface-alt: #FBFAFF; --border: #E4E0F0; --border-strong: #CFCBDD;
-  --text: #201E2B; --text-muted: #55526A; --text-faint: #6B6880;
-  --primary: #CF4F26; --primary-hover: #B3411D; --primary-soft: #FBE3D6; --accent: #CF4F26; --logo-blue: #CF4F26;
-  --success: #176B45; --success-soft: #DDF3E5; --check-green: #3FA06B;
-  --font-sans: 'DM Sans', 'Hanken Grotesk', 'Segoe UI', system-ui, -apple-system, sans-serif;
-  --font-serif: 'Bricolage', 'Hanken Grotesk', 'Segoe UI', system-ui, sans-serif;
-  --radius-sm: 10px; --radius: 14px;
-}
-.topnav { background: var(--bg); }
+/* Same look as tryjobai.com (Dec 2026): the app's own blue + Hanken Grotesk from app.css, text logo "Job-AI". */
 .tn-badge { display: none; }
-.tn-name { font-family: 'Bricolage', var(--font-sans); font-weight: 800; font-size: 22px; }
-.tn-name b { background: var(--primary); color: #fff; padding: 1px 7px; border-radius: 9px; margin-left: 2px; font-weight: 800; }
-h1, h2 { font-family: 'Bricolage', var(--font-sans); }
-.app-footer { background: var(--primary-soft); border-top: 1px solid var(--border); color: var(--primary-hover); }
+.tn-name b { color: var(--logo-blue); font-weight: 700; }
+.tn-name b::before { content: '-'; color: var(--text); }
 #w-email { padding: 10px 12px; border: 1.5px solid var(--border-strong); border-radius: var(--radius-sm); font: inherit; font-size: 15px; background: var(--surface); color: var(--text); outline: none; }
 #w-email:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft); }
 
@@ -84,7 +69,7 @@ h1, h2 { font-family: 'Bricolage', var(--font-sans); }
 .w-car-slide { position: absolute; inset: 0; display: flex; align-items: center; gap: 14px; text-align: left; padding: 12px 16px; background: var(--surface-alt); border: 1.5px solid var(--border); border-radius: var(--radius); opacity: 0; transform: translateY(100%); transition: transform .45s cubic-bezier(.2,.8,.2,1), opacity .45s; }
 .w-car-slide.on { opacity: 1; transform: none; }
 .w-car-slide.out { opacity: 0; transform: translateY(-100%); }
-.w-car-slide strong { display: block; font-family: 'Bricolage', var(--font-sans); font-size: 16px; color: var(--text); }
+.w-car-slide strong { display: block; font-family: var(--font-sans); font-weight: 700; font-size: 16px; color: var(--text); }
 .w-car-slide span:not(.w-car-ic) { display: block; font-size: 13.5px; color: var(--text-muted); line-height: 1.4; }
 .w-car-ic { flex: none; width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; background: var(--primary-soft); color: var(--primary); }
 .w-car-ic.ok { background: var(--success-soft); color: var(--success); }
@@ -124,7 +109,7 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 .mc-slide { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; opacity: 0; transform: translateX(40px); transition: transform .45s cubic-bezier(.2,.8,.2,1), opacity .45s; pointer-events: none; }
 .mc-slide.on { opacity: 1; transform: none; pointer-events: auto; }
 .mc-slide.out { opacity: 0; transform: translateX(-40px); }
-.mc-slide strong { font-family: 'Bricolage', var(--font-sans); font-size: 16px; color: var(--text); }
+.mc-slide strong { font-family: var(--font-sans); font-weight: 700; font-size: 16px; color: var(--text); }
 .mc-slide span { font-size: 13.5px; color: var(--text-muted); line-height: 1.4; }
 .mc-slide button { margin: auto 0 0; }
 .mc-dots { display: flex; gap: 7px; margin-top: 10px; }
@@ -177,7 +162,7 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 .notice-overlay { position: fixed; inset: 0; z-index: 3000; display: grid; place-items: center; padding: 16px; background: rgba(32, 30, 43, .35); animation: nt-fade .2s ease-out; }
 .notice-overlay.out { animation: nt-fade .2s ease-in reverse forwards; }
 .notice-modal { width: min(400px, 100%); background: var(--surface); border: 2px solid var(--text); border-radius: 22px; padding: 26px 24px 22px; text-align: left; animation: nt-pop .38s cubic-bezier(.3,1.5,.5,1); }
-.notice-modal h2 { margin: 10px 0 12px; font: 800 24px/1.1 'Bricolage', var(--font-sans); letter-spacing: -.02em; }
+.notice-modal h2 { margin: 10px 0 12px; font: 700 24px/1.15 var(--font-sans); letter-spacing: -.02em; }
 .notice-modal p { margin: 0 0 10px; color: var(--text-muted); font-size: 15px; line-height: 1.45; }
 .notice-modal .notice-small { font-size: 13px; color: var(--text-faint); }
 .notice-badge { display: inline-block; font: 700 11px var(--font-sans); letter-spacing: .08em; text-transform: uppercase; color: var(--primary-hover); background: var(--primary-soft); border-radius: 999px; padding: 3px 10px; }
@@ -210,7 +195,7 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 /* One-off message from Job-AI for this user (set from the admin panel) */
 .user-notice { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; border: 2px solid var(--primary); background: var(--primary-soft); animation: nt-pop .38s cubic-bezier(.3,1.5,.5,1); }
 .user-notice .un-text { display: grid; gap: 4px; min-width: 0; flex: 1 1 300px; }
-.user-notice strong { font-family: 'Bricolage', var(--font-sans); font-size: 17px; color: var(--text); }
+.user-notice strong { font-family: var(--font-sans); font-weight: 700; font-size: 17px; color: var(--text); }
 .user-notice span { font-size: 14px; color: var(--text-muted); line-height: 1.45; }
 .user-notice .un-actions { display: flex; gap: 10px; align-items: center; }
 .user-notice .un-actions .primary { margin: 0; }
@@ -219,7 +204,7 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 /* Few jobs found: related title chips */
 .few-jobs-card { border: 2px solid var(--primary); }
 .fj-top { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; }
-.fj-top strong { display: block; font-family: 'Bricolage', var(--font-sans); font-size: 17px; color: var(--text); }
+.fj-top strong { display: block; font-family: var(--font-sans); font-weight: 700; font-size: 17px; color: var(--text); }
 .fj-top span { font-size: 14px; color: var(--text-muted); }
 .fj-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
 .fj-chip { border: 2px solid var(--text); background: var(--surface); color: var(--text); border-radius: 999px; padding: 6px 14px; font: 600 13.5px var(--font-sans); cursor: pointer; margin: 0; }
@@ -227,3 +212,15 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 .fj-load { font-size: 13.5px; color: var(--text-faint); }
 .fj-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .fj-actions button { margin: 0; }
+
+/* First 5 applications: live progress card */
+.first-five-card { border: 2px solid var(--primary); }
+.ff-top strong { display: block; font-family: var(--font-sans); font-weight: 700; font-size: 17px; color: var(--text); }
+.ff-top span { font-size: 14px; color: var(--text-muted); }
+.ff-bar { height: 8px; border-radius: 999px; background: var(--surface-2, #e5e7eb); margin: 12px 0; overflow: hidden; }
+.ff-bar i { display: block; height: 100%; background: var(--primary); border-radius: 999px; transition: width .4s ease; }
+.ff-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.ff-list li { display: flex; gap: 8px; align-items: baseline; font-size: 14px; flex-wrap: wrap; }
+.ff-list small { color: var(--text-muted); }
+.ff-tick { color: var(--success, #15803d); font-weight: 700; }
+@media (prefers-reduced-motion: reduce) { .ff-bar i { transition: none; } }

@@ -379,7 +379,7 @@ globalThis.__jobaiSiteAuth = async (site, ok) => {
 // site signed in, agents started, first application). Anonymous: this install's
 // random device id plus the step name, each step sent once. Same as the app.
 const SETUP_BACKEND = 'https://api.tryjobai.com';
-async function sendStep(step) {
+async function sendStep(step, extra = {}) {
   // Test builds and automated browsers (CI, screen recordings) must not count as real users.
   if (process.env.JOBAI_TEST === '1' || navigator.webdriver) return;
   try {
@@ -387,13 +387,24 @@ async function sendStep(step) {
     if (sent.includes(step)) return;
     const r = await fetch(`${SETUP_BACKEND}/v1/telemetry/step`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ install_id: await deviceId(), step, client: 'extension', version: chrome.runtime.getManifest().version }),
+      body: JSON.stringify({ install_id: await deviceId(), step, client: 'extension', version: chrome.runtime.getManifest().version, ...extra }),
       signal: AbortSignal.timeout(10000),
     });
     if (r.ok) await store.set('stepsSent', [...new Set([...((await store.get('stepsSent')) || []), step])]);
   } catch (_) {}
 }
 globalThis.__jobaiStep = sendStep;
+// How long after first pressing Start the 1st and 5th applications went out (seconds).
+// Only timed when Start was first pressed before any application (firstStartAt).
+async function sendAppliedSteps() {
+  const n = (await store.jobs()).filter((j) => j.status === 'applied' && !j.manual && j.source !== 'usajobs').length;
+  if (!n) return;
+  const at = await store.get('firstStartAt');
+  const extra = at ? { secs: Math.max(0, Math.round((Date.now() - at) / 1000)) } : {};
+  await sendStep('first_applied', extra);
+  if (n >= 5) await sendStep('fifth_applied', extra);
+}
+globalThis.__jobaiApplied = () => { sendAppliedSteps().catch(() => {}); updateBadge(); };
 // How each company-site job ended (sent, skipped and why, or waiting), so we can see what
 // "Fully automatic" gives up. Anonymous: the random device id, the site type and the result.
 globalThis.__jobaiOutcome = async (ats, kind) => {
@@ -409,13 +420,20 @@ async function checkSteps() {
     if (licenceActive(await store.get('license'))) sendStep('activated');
     const cv = await store.get('cv');
     if (cv && cv.text) sendStep('cv_added');
-    if ((await store.jobs()).some((j) => j.status === 'applied')) sendStep('first_applied');
+    await sendAppliedSteps();
   } catch (_) {}
 }
 sendStep('opened');
 checkSteps();
 setInterval(checkSteps, 5 * 60 * 1000);
 
+// The first time Start is pressed (before any application), for the time-to-application beacon.
+async function markFirstStart() {
+  if (await store.get('firstStartAt')) return;
+  if ((await store.jobs()).some((j) => j.status === 'applied')) return;
+  await store.set('firstStartAt', Date.now());
+  updateBadge();
+}
 // start() resolves when the agent has fully stopped; kept so an update can wait for it.
 // A restart waits for the previous run to finish its step, so two runs never overlap.
 function runAgent(key) {
@@ -423,6 +441,7 @@ function runAgent(key) {
   const a = agents[key]; const prev = a.loop;
   a.loop = (async () => { if (prev) await prev.catch(() => {}); return a.start(); })();
   sendStep('agents_started');
+  markFirstStart().catch(() => {});
 }
 // Agents are running and the user picked another region: stay (default) or switch and stop them.
 const REGION_NAME = { uk: 'the UK', us: 'the USA', ca: 'Canada' };
@@ -521,7 +540,38 @@ async function firstWinCount(region) {
     const n = (await feedJobs(REGION_CC[region])).filter((j) => titleMatch.titleMatches(j.title, m)).length;
     fwCache = { key, n, at: Date.now() };
     return n;
-  } catch (_) { return 0; }
+  } catch (_) { return null; }
+}
+// Related job titles as tick-boxes ("few jobs" and first-win cards). Ticked ones are added to the
+// user's job titles, then onAdd() runs.
+function wireRelatedTitles(box, addBtn, profile, region, onAdd) {
+  if (!box || !addBtn) return;
+  const have = new Set((profile.searchTerms || []).map((t) => t.toLowerCase()));
+  const picked = new Set();
+  const cc = region === 'us' ? 'US' : 'GB';
+  Promise.all((profile.searchTerms || []).slice(0, 3).map((t) => fetch(`${BACKEND}/jobs/titles.json?country=${cc}&q=${encodeURIComponent(t)}`, { signal: AbortSignal.timeout(10000) }).then((r) => r.json()).catch(() => ({ titles: [] }))))
+    .then((res) => {
+      const titles = [...new Set(res.flatMap((r) => r.titles || []))].filter((t) => !have.has(t.toLowerCase())).slice(0, 8);
+      if (!titles.length) { box.innerHTML = '<span class="fj-load">No related titles found. Try adding one yourself in Search preferences.</span>'; return; }
+      box.innerHTML = titles.map((t) => `<button type="button" class="fj-chip" aria-pressed="false">${esc(t)}</button>`).join('');
+      box.addEventListener('click', (e) => { const c = e.target.closest('.fj-chip'); if (!c) return; const on = c.getAttribute('aria-pressed') !== 'true'; c.setAttribute('aria-pressed', on); if (on) picked.add(c.textContent); else picked.delete(c.textContent); addBtn.disabled = !picked.size; });
+    });
+  addBtn.addEventListener('click', async () => {
+    if (!picked.size) return;
+    const p = await store.get('profile'); const terms = [...(p.searchTerms || []), ...picked].slice(0, 40);
+    await store.patch('profile', { searchTerms: terms });
+    store.log(`Added ${picked.size} job title${picked.size === 1 ? '' : 's'}: ${[...picked].join(', ')}`);
+    await onAdd();
+  });
+}
+// Extension icon badge during the first 5 applications: 0/5 on the first Start, then 1/5 ... 5/5.
+async function updateBadge() {
+  try {
+    if (!(await store.get('firstStartAt'))) return;
+    const n = ((await store.jobs()) || []).filter((j) => j.status === 'applied' && !j.manual && j.source !== 'usajobs').length;
+    await chrome.action.setBadgeBackgroundColor({ color: '#2563eb' });
+    await chrome.action.setBadgeText({ text: n <= 5 ? `${n}/5` : '' });
+  } catch (_) {}
 }
 // Company sites on Manatal (careers-page.com) need one extra site permission. Chrome only lets us ask
 // during a click, so the first Start asks once (never again if they say no); more jobs if they allow it.
@@ -987,6 +1037,8 @@ VIEWS.dashboard = async function renderDashboardView() {
     const hasLicence = licenceActive(license);
     const weekAgoF = Date.now() - 7 * 864e5;
     const foundWeek = all.filter((j) => Date.parse(j.updatedAt || j.appliedAt || 0) >= weekAgoF).length;
+    // The first 5 applications after the first Start: a live "Application 3 of 5 sent" card.
+    const firstStartAt = await store.get('firstStartAt');
     const fewJobs = !fh && hasLicence && region !== 'ca' && all.length > 0 && foundWeek < 20 && (profile.searchTerms || []).length > 0
       && (!settings.fewJobsSnoozeUntil || Date.now() > Date.parse(settings.fewJobsSnoozeUntil));
     // Trial days left (null when not on a trial), and a trial or plan that has run out.
@@ -1142,9 +1194,30 @@ VIEWS.dashboard = async function renderDashboardView() {
         <div class="fj-actions"><button class="primary" id="fj-add" disabled>Add titles</button>${profile.matchLevel !== 'wide' ? '<button class="secondary" id="fj-wide">Use a wider match</button>' : ''}<span class="status-msg" id="fj-st"></span></div></div>` : ''}
       ${canRun.ats && !applied.length && !running ? `<div class="card first-win-card" style="border:1.5px solid var(--accent, #2563eb);display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
         <div><h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)" id="fw-count">Checking live jobs for you...</h3>
-        <p class="card-hint" style="margin:0">Press start. Your first application usually goes out in minutes.</p></div>
+        <p class="card-hint" style="margin:0" id="fw-hint">Press start. Your first application usually goes out in minutes.</p></div>
         <button class="primary" id="fw-start">▶ Send my first application</button>
+        <div id="fw-more" hidden style="flex-basis:100%"><div class="fj-chips" id="fw-chips" style="margin-top:0"><span class="fj-load">Finding related titles…</span></div><div class="fj-actions"><button class="secondary" id="fw-add" disabled>Add titles</button></div></div>
       </div>` : ''}
+      ${firstStartAt && applied.length < 5 && (running || applied.length > 0) ? (() => {
+        const sent = applied.slice().sort((a, b) => String(a.appliedAt || '').localeCompare(String(b.appliedAt || '')));
+        const n = sent.length;
+        return `<div class="card first-five-card" id="first-five">
+        <div class="ff-top"><strong>${n ? `Application ${n} of 5 sent` : 'Finding your first application'}</strong><span>${running ? (tailoring ? 'Tailoring your CV for the next one.' : 'Checking jobs that fit your CV.') : 'Press Start applying to carry on.'}</span></div>
+        <div class="ff-bar" role="progressbar" aria-valuemin="0" aria-valuemax="5" aria-valuenow="${n}"><i style="width:${Math.max(4, n * 20)}%"></i></div>
+        ${n ? `<ol class="ff-list">${sent.map((j) => `<li><span class="ff-tick">✓</span><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small></li>`).join('')}</ol>` : ''}
+      </div>`;
+      })() : ''}
+      ${hasLicence && license.status === 'trial' && firstStartAt && applied.length >= 5 && !settings.upgradeCardHidden ? (() => {
+        // After the 5th application: the real result so far, and the plan. Sending carries on.
+        const names = [...new Set(applied.slice().sort((a, b) => String(a.appliedAt || '').localeCompare(String(b.appliedAt || ''))).map((j) => j.company).filter(Boolean))];
+        const shown = names.slice(0, 3).map(esc).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
+        const left = license.trialApps ? Math.max(0, license.trialApps - (license.trialAppsSent || 0)) : null;
+        return `<div class="card first-five-card" id="upgrade-card">
+        <div class="ff-top"><strong>${applied.length} tailored applications sent</strong><span>${shown ? `Sent to ${shown}. ` : ''}${left !== null ? `${left} free application${left === 1 ? '' : 's'} left on your trial.` : 'Your agents keep applying during your free trial.'}</span></div>
+        <p class="card-hint" style="margin:10px 0 12px">Subscribe to keep up to 25 tailored applications a day going out${uk ? ', first month half price' : ''}. Cancel any time.</p>
+        <div class="fj-actions"><button class="primary" id="ff-sub">Subscribe now</button><button class="welcome-skip-link" id="ff-hide">Not now</button></div>
+      </div>`;
+      })() : ''}
 
       ${setupDone.cvs && setupDone.personal ? `<div class="card get-started-card gs-mini"><span class="gs-mini-tick">✓</span><span class="gs-mini-text">${running ? 'You\'re set up. Job-AI is applying for you.' : 'You\'re set up. Press <strong>Start applying</strong> to go.'}</span>${allSetup ? '<button class="jump-link gs-edit" id="gs-edit" type="button">Edit details</button>' : ''}<span class="status-msg" id="gs-cv-st"></span></div>` : `<div class="card get-started-card">
         <h3>How to start applying</h3>
@@ -1243,7 +1316,18 @@ VIEWS.dashboard = async function renderDashboardView() {
     });
     $('#stop-all').addEventListener('click', () => { Object.values(agents).forEach((a) => a.stop()); renderDashboard(); });
     $('#fw-start')?.addEventListener('click', () => $('#start-all').click());
-    if ($('#fw-count')) firstWinCount(region).then((n) => { const h = $('#fw-count'); if (h) h.textContent = n ? `${n >= 50 ? '50+' : n} live job${n === 1 ? '' : 's'} fit you right now` : 'Your agents are ready to find jobs for you'; });
+    if ($('#fw-count')) firstWinCount(region).then((n) => {
+      const h = $('#fw-count'); if (!h) return;
+      if (n === null) { h.textContent = 'Your agents are ready to find jobs for you'; return; }
+      if (n >= 5) { h.textContent = `${n >= 50 ? '50+' : n} live jobs fit you right now`; return; }
+      // Fewer than 5: say so now, not after a run that sends nothing, and offer related titles.
+      h.textContent = n ? `Only ${n} job${n === 1 ? '' : 's'} on company websites fit${n === 1 ? 's' : ''} your job titles right now` : 'No jobs on company websites fit your job titles right now';
+      $('#fw-hint').textContent = 'Add a few related titles so Job-AI has more jobs to apply for.';
+      if (region === 'ca') return;
+      $('#fw-more').hidden = false;
+      wireRelatedTitles($('#fw-chips'), $('#fw-add'), profile, region, async () => { await loadConfig(); fwCache = null; VIEWS.dashboard(); });
+    });
+    updateBadge();
     $$('.region-opt').forEach((b) => b.addEventListener('click', async () => {
       if (b.classList.contains('active')) return;
       // Agents running: switching would stop them, so ask first instead of stopping silently.
@@ -1256,22 +1340,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#dash-tailor')?.addEventListener('click', () => navigate('tailor'));
     $('#jump-agents')?.addEventListener('click', () => jumpTo($('#dash-agents')));
     if (fewJobs) {
-      const have = new Set((profile.searchTerms || []).map((t) => t.toLowerCase()));
-      const picked = new Set();
-      const cc = region === 'us' ? 'US' : 'GB';
-      Promise.all((profile.searchTerms || []).slice(0, 3).map((t) => fetch(`${BACKEND}/jobs/titles.json?country=${cc}&q=${encodeURIComponent(t)}`, { signal: AbortSignal.timeout(10000) }).then((r) => r.json()).catch(() => ({ titles: [] }))))
-        .then((res) => {
-          const box = $('#fj-chips'); if (!box) return;
-          const titles = [...new Set(res.flatMap((r) => r.titles || []))].filter((t) => !have.has(t.toLowerCase())).slice(0, 8);
-          if (!titles.length) { box.innerHTML = '<span class="fj-load">No related titles found. Try adding one yourself in Search preferences.</span>'; return; }
-          box.innerHTML = titles.map((t) => `<button type="button" class="fj-chip" aria-pressed="false">${esc(t)}</button>`).join('');
-          box.addEventListener('click', (e) => { const c = e.target.closest('.fj-chip'); if (!c) return; const on = c.getAttribute('aria-pressed') !== 'true'; c.setAttribute('aria-pressed', on); if (on) picked.add(c.textContent); else picked.delete(c.textContent); $('#fj-add').disabled = !picked.size; });
-        });
-      $('#fj-add')?.addEventListener('click', async () => {
-        const p = await store.get('profile'); const terms = [...(p.searchTerms || []), ...picked].slice(0, 40);
-        await store.patch('profile', { searchTerms: terms }); await store.patch('settings', { fewJobsSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString() });
-        store.log(`Added ${picked.size} job title${picked.size === 1 ? '' : 's'}: ${[...picked].join(', ')}`); VIEWS.dashboard();
-      });
+      wireRelatedTitles($('#fj-chips'), $('#fj-add'), profile, region, async () => { await store.patch('settings', { fewJobsSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString() }); VIEWS.dashboard(); });
       $('#fj-wide')?.addEventListener('click', async () => { await store.patch('profile', { matchLevel: 'wide', minScore: null }); setSt('#fj-st', 'Wider match is on.'); $('#fj-wide').remove(); });
       $('#fj-no')?.addEventListener('click', async () => { await store.patch('settings', { fewJobsSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString() }); VIEWS.dashboard(); });
     }
@@ -1385,6 +1454,8 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#do-list')?.addEventListener('click', () => $('#nhs-list')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     $('#do-no')?.addEventListener('click', async () => { await store.patch('settings', { draftOfferHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
     $('#so-no')?.addEventListener('click', async () => { await store.patch('settings', { submitOfferHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
+    $('#ff-sub')?.addEventListener('click', () => openTab(`https://tryjobai.com/pricing?lk=${encodeURIComponent(license.key)}&utm_source=extension&utm_campaign=fifth_application`));
+    $('#ff-hide')?.addEventListener('click', async () => { await store.patch('settings', { upgradeCardHidden: true }); VIEWS.dashboard(); });
     $('#keep-jobai')?.addEventListener('click', () => openTab(`https://tryjobai.com/pricing?lk=${encodeURIComponent(license.key)}&utm_source=extension&utm_campaign=${license.status === 'setup' ? 'after_setup' : ended ? 'trial_ended' : 'trial_ending'}`));
     $('#wider-yes')?.addEventListener('click', async () => {
       // Wider from now on, and this week's close misses get checked again.
@@ -3075,7 +3146,7 @@ async function remotePost(path, body, signal) {
 // Test builds only (node build.mjs --test): lets automated tests drive the same objects.
 // Release builds leave this out, so nothing internal is exposed on the page.
 if (process.env.JOBAI_TEST === '1') {
-  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
+  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
 }
 
 navigate('dashboard');

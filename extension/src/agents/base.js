@@ -10,6 +10,22 @@ const salary = require('../../../bot/modules/salary_filter');
 const sponsorship = require('../../../bot/modules/sponsorship');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ROUND_MS = 20 * 60 * 1000;
+const llm = require('../shims/llm.js');
+
+// LinkedIn, Reed and NHS jobs: is the employer on the UK sponsor register? Asked once per
+// company. A failed check counts as "no" (the old behaviour) and is asked again next time.
+const sponsorCache = new Map();
+async function isLicensedSponsor(company) {
+  const c = String(company || '').trim();
+  if (!c) return false;
+  if (sponsorCache.has(c)) return sponsorCache.get(c);
+  try {
+    const r = await fetch('https://api.tryjobai.com/v1/sponsors/check?company=' + encodeURIComponent(c), { headers: llm.headers(), signal: AbortSignal.timeout(10000) });
+    const ok = r.ok && (await r.json()).licensed === true;
+    if (r.ok) sponsorCache.set(c, ok);
+    return ok;
+  } catch (_) { return false; }
+}
 
 export function detectWorkType(d) {
   d = String(d || '').toLowerCase();
@@ -152,7 +168,7 @@ export class SiteAgent {
     if (cfg.APPLICANT.seekSponsorship && !(await sponsorship.offersSponsorship(details.description).catch(() => false))) {
       // Most adverts never mention sponsorship. An employer on the UK sponsor register (the job
       // feed's licensed_sponsor) can still go through unless the advert rules it out.
-      if (!details.licensedSponsor) return add({ status: 'skipped', reason: 'No sponsorship offered' });
+      if (!details.licensedSponsor && !(await isLicensedSponsor(job.company))) return add({ status: 'skipped', reason: 'No sponsorship offered' });
       const lic = sponsorship.licensedSponsorOk(details.description);
       if (!lic.ok) return add({ status: 'skipped', reason: lic.why });
     }
@@ -213,9 +229,12 @@ export class SiteAgent {
       let r;
       try { r = await this.apply(job); } catch (e) { r = { error: e.message }; }
       await this.record(job, r);
-      await sleep(8000 + Math.random() * 7000);
+      await sleep(this.pauseAfter(job));
     }
   }
+
+  // Pause between applications, so forms on job sites aren't filled at machine speed.
+  pauseAfter() { return 8000 + Math.random() * 7000; }
 
   async record(job, r) {
     if (r === true) { await store.updateJob(job.jobId, { status: 'applied', appliedAt: new Date().toISOString() }); this.log(`✓ Applied: ${job.title}`); }

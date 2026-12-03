@@ -53,7 +53,7 @@ or
 RELEVANT: NO - <max 8 word reason>`;
 
   try {
-    const out = String(await llmChat(prompt) || '');
+    const out = String(await llmChat(prompt, undefined, { maxTokens: 60 }) || '');
     const m = out.match(/RELEVANT:\s*(YES|NO)\b[^\n]*/i);
     if (!m) return { relevant: true, reason: 'unparseable LLM reply — fail open' };
     if (/^NO/i.test(m[1])) {
