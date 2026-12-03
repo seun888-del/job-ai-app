@@ -635,6 +635,18 @@ async function resumeAfterChromeStart() {
 }
 // Chrome may restore this tab before it says it has started, so also listen for the signal.
 chrome.storage.onChanged.addListener((c, area) => { if (area === 'local' && c.startupOpen && c.startupOpen.newValue) resumeAfterChromeStart(); });
+// A setup code handed over by tryjobai.com (background.js). The welcome screen claims it; if the
+// welcome was already closed and Job-AI isn't signed in, it opens again so the setup comes in.
+async function takeHandover() {
+  const p = await store.get('pendingSetup');
+  if (!p || p.state !== 'new') return;
+  const lic = (await store.get('license')) || {};
+  if (lic.key) { await store.set('pendingSetup', { ...p, state: 'already' }); return; }
+  if (globalThis.__jobaiHandover && $('.welcome-overlay')) return globalThis.__jobaiHandover();
+  openSetup();
+}
+chrome.storage.onChanged.addListener((c, area) => { if (area === 'local' && c.pendingSetup && c.pendingSetup.newValue && c.pendingSetup.newValue.state === 'new') takeHandover(); });
+setTimeout(takeHandover, 1500);
 setTimeout(resumeAfterChromeStart, 2000);
 
 // One time: the Search page used to fill in 70% for everyone, so a saved 70 is almost always that
@@ -1168,10 +1180,17 @@ VIEWS.dashboard = async function renderDashboardView() {
           <div><h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">Job-AI is set up and ready</h3>
           <p class="card-hint" style="margin:0">Pick a plan and your agents start straight away. Up to 25 a day.${uk ? ' Your first month is half price.' : ''} Cancel any time.</p></div>
           <button class="primary" id="keep-jobai">Pick a plan</button></div>`
-        : ended ? `<div class="card" style="border:1.5px solid var(--accent, #2563eb);display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap">
-          <div><h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">${applied.length ? `Job-AI sent ${applied.length} application${applied.length === 1 ? '' : 's'} for you` : 'Your free trial has ended'}</h3>
-          <p class="card-hint" style="margin:0">${applied.length ? 'Your free trial has ended, so your agents have stopped.' : 'Your agents have stopped.'} Pick a plan to start again. Up to 25 a day.${uk ? ' Your first month is half price.' : ''}</p></div>
-          <button class="primary" id="keep-jobai">Keep Job-AI</button></div>`
+        : ended ? (() => {
+          // The trial-ended moment: what Job-AI actually sent (employer, job, the tailored CV), and
+          // any tailored applications already waiting. Real numbers only.
+          const sent = applied.slice().sort((a, b) => String(b.appliedAt || '').localeCompare(String(a.appliedAt || ''))).slice(0, 5);
+          const waiting = all.filter((j) => j.status === 'cv_ready').length;
+          return `<div class="card first-five-card" id="trial-ended">
+          <div class="ff-top"><strong>${applied.length ? `Job-AI sent ${applied.length} tailored application${applied.length === 1 ? '' : 's'} for you` : 'Your free trial has ended'}</strong><span>${applied.length ? 'Your free trial has ended, so your agents have stopped.' : 'Your agents have stopped.'}</span></div>
+          ${sent.length ? `<ol class="ff-list" style="margin-top:12px">${sent.map((j) => `<li><span class="ff-tick">✓</span><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small>${j.cvPath ? `<button class="welcome-skip-link view-cv-btn" data-id="${esc(j.jobId)}" style="margin:0 0 0 auto;padding:0">View CV</button>` : ''}</li>`).join('')}</ol>` : ''}
+          <p class="card-hint" style="margin:12px 0">${waiting ? `${waiting} more tailored application${waiting === 1 ? ' is' : 's are'} ready to send. ` : ''}Pick a plan and Job-AI keeps applying, up to 25 a day. Cancel any time.</p>
+          <div class="fj-actions"><button class="primary" id="keep-jobai">${uk ? 'Keep applying, first month £4.99' : 'Keep applying'}</button></div>
+        </div>`; })()
         : `<div class="no-license-banner"><span>Set up Job-AI to run the Agents. It takes a few minutes.</span><button class="no-license-cta" id="nl-setup">Set up Job-AI →</button></div>`}
 
       ${userNotice ? `<div class="card user-notice" id="user-notice"><div class="un-text"><strong>${esc(userNotice.title)}</strong><span>${esc(userNotice.body)}</span></div><div class="un-actions">${userNotice.action !== 'none' ? `<button class="primary" id="un-go">${esc(userNotice.button || NOTICE_BTN[userNotice.action] || 'Go')}</button>` : ''}<button class="welcome-skip-link" id="un-no">${userNotice.action === 'none' ? 'Got it' : 'Not now'}</button></div></div>` : ''}
@@ -1205,17 +1224,6 @@ VIEWS.dashboard = async function renderDashboardView() {
         <div class="ff-top"><strong>${n ? `Application ${n} of 5 sent` : 'Finding your first application'}</strong><span>${running ? (tailoring ? 'Tailoring your CV for the next one.' : 'Checking jobs that fit your CV.') : 'Press Start applying to carry on.'}</span></div>
         <div class="ff-bar" role="progressbar" aria-valuemin="0" aria-valuemax="5" aria-valuenow="${n}"><i style="width:${Math.max(4, n * 20)}%"></i></div>
         ${n ? `<ol class="ff-list">${sent.map((j) => `<li><span class="ff-tick">✓</span><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small></li>`).join('')}</ol>` : ''}
-      </div>`;
-      })() : ''}
-      ${hasLicence && license.status === 'trial' && firstStartAt && applied.length >= 5 && !settings.upgradeCardHidden ? (() => {
-        // After the 5th application: the real result so far, and the plan. Sending carries on.
-        const names = [...new Set(applied.slice().sort((a, b) => String(a.appliedAt || '').localeCompare(String(b.appliedAt || ''))).map((j) => j.company).filter(Boolean))];
-        const shown = names.slice(0, 3).map(esc).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
-        const left = license.trialApps ? Math.max(0, license.trialApps - (license.trialAppsSent || 0)) : null;
-        return `<div class="card first-five-card" id="upgrade-card">
-        <div class="ff-top"><strong>${applied.length} tailored applications sent</strong><span>${shown ? `Sent to ${shown}. ` : ''}${left !== null ? `${left} free application${left === 1 ? '' : 's'} left on your trial.` : 'Your agents keep applying during your free trial.'}</span></div>
-        <p class="card-hint" style="margin:10px 0 12px">Subscribe to keep up to 25 tailored applications a day going out${uk ? ', first month half price' : ''}. Cancel any time.</p>
-        <div class="fj-actions"><button class="primary" id="ff-sub">Subscribe now</button><button class="welcome-skip-link" id="ff-hide">Not now</button></div>
       </div>`;
       })() : ''}
 
@@ -1454,8 +1462,6 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#do-list')?.addEventListener('click', () => $('#nhs-list')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     $('#do-no')?.addEventListener('click', async () => { await store.patch('settings', { draftOfferHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
     $('#so-no')?.addEventListener('click', async () => { await store.patch('settings', { submitOfferHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
-    $('#ff-sub')?.addEventListener('click', () => openTab(`https://tryjobai.com/pricing?lk=${encodeURIComponent(license.key)}&utm_source=extension&utm_campaign=fifth_application`));
-    $('#ff-hide')?.addEventListener('click', async () => { await store.patch('settings', { upgradeCardHidden: true }); VIEWS.dashboard(); });
     $('#keep-jobai')?.addEventListener('click', () => openTab(`https://tryjobai.com/pricing?lk=${encodeURIComponent(license.key)}&utm_source=extension&utm_campaign=${license.status === 'setup' ? 'after_setup' : ended ? 'trial_ended' : 'trial_ending'}`));
     $('#wider-yes')?.addEventListener('click', async () => {
       // Wider from now on, and this week's close misses get checked again.
@@ -2790,9 +2796,10 @@ async function initOnboarding() {
       const b = $('#w-go'); b.disabled = true;
       const done = await claimPhoneSetup($('#w-code').value, (t, err) => setSt('#w-st', t, err));
       b.disabled = false;
-      if (!done) return;
+      if (!done) return false;
       // Set up on the phone already? The CV came with the code, so skip straight to the check.
       if ((await getCvs()).length) showCheck(); else step('ws-cv');
+      return true;
     };
     const finish = async () => {
       // Apply by email: Chrome only allows the site permission inside the click, so ask first.
@@ -2871,6 +2878,19 @@ async function initOnboarding() {
     $('#w-cv').addEventListener('click', () => pickCv('#w-st', () => showCheck()));
     $('#w-li').addEventListener('click', () => linkedInCv('#w-st', (msg) => { showCheck(); setSt('#w-st', '✓ ' + msg); }));
     $('#w-done').addEventListener('click', finish);
+    // The setup page on tryjobai.com handed its code over (background.js): bring the setup in and
+    // go straight to the last check. No email, no typing.
+    const handover = async () => {
+      const p = await store.get('pendingSetup');
+      if (!p || p.state !== 'new' || !document.body.contains($('#w-code'))) return;
+      await store.set('pendingSetup', { ...p, state: 'claiming' });
+      $('#ws-code-sub').textContent = 'Bringing in what you set up on tryjobai.com.';
+      $('#w-code').value = p.code; step('ws-code');
+      const ok = await go();
+      await store.set('pendingSetup', { code: p.code, state: ok ? 'done' : 'failed', at: Date.now() });
+    };
+    globalThis.__jobaiHandover = handover;
+    handover();
     // Came from the setup quiz? That page already emailed a code and marks its tab #code-sent,
     // so skip the email step and ask for the code straight away.
     const SENT = /^https:\/\/(?:www\.)?tryjobai\.com\/start[^#]*#code-sent|^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/start[^#]*#code-sent/;

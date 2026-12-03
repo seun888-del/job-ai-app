@@ -8,6 +8,25 @@ async function openDashboard(quiet) {
 }
 
 chrome.action.onClicked.addListener(() => openDashboard());
+
+// The setup page on tryjobai.com hands its 6-digit code over, so nobody types it. Only that site
+// can message the extension (manifest externally_connectable), and only a code is accepted: the
+// dashboard claims it the same way as a typed code (claimPhoneSetup) and reports back here.
+const SETUP_ORIGIN = process.env.JOBAI_TEST === '1' ? /^(https:\/\/(www\.)?tryjobai\.com|http:\/\/127\.0\.0\.1(:\d+)?)$/ : /^https:\/\/(www\.)?tryjobai\.com$/;
+chrome.runtime.onMessageExternal.addListener((msg, sender, reply) => {
+  if (!SETUP_ORIGIN.test(sender.origin || '') || !msg || msg.type !== 'jobai_setup') return false;
+  (async () => {
+    const code = String(msg.code || '').replace(/\D/g, '');
+    const { license, pendingSetup: p } = await chrome.storage.local.get(['license', 'pendingSetup']);
+    if (p && p.code === code) return reply({ state: p.state }); // the page asking how it went
+    if (license && license.key) return reply({ state: 'already' }); // never replace a signed-in account
+    if (code.length !== 6) return reply({ state: 'failed' });
+    await chrome.storage.local.set({ pendingSetup: { code, state: 'new', at: Date.now() } });
+    await openDashboard();
+    reply({ state: 'new' });
+  })().catch(() => reply({ state: 'failed' }));
+  return true;
+});
 // "Open when Chrome starts" (dashboard, This computer): open the dashboard in the background and
 // tell it Chrome has just started, so it carries on with the agents that were running.
 chrome.runtime.onStartup.addListener(async () => {

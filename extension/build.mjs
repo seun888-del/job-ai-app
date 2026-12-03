@@ -25,6 +25,12 @@ const test = process.argv.includes('--test') || watch;
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 cpSync(resolve(here, 'public'), out, { recursive: true });
+if (test) {
+  // Scratchpad tests serve the setup page from 127.0.0.1, so test builds let it hand over a code too.
+  const mfPath = resolve(out, 'manifest.json'); const mf = JSON.parse(readFileSync(mfPath, 'utf8'));
+  mf.externally_connectable = { matches: [...((mf.externally_connectable || {}).matches || []), 'http://127.0.0.1/*'] };
+  writeFileSync(mfPath, JSON.stringify(mf, null, 2));
+}
 // PDF reader (CV text) runs its worker from a bundled file; Word reader is a browser build.
 copyFileSync(resolve(root, 'node_modules/pdfjs-dist/build/pdf.worker.min.mjs'), resolve(out, 'pdf.worker.min.mjs'));
 // Same look as the desktop app: its own stylesheet and fonts, copied at build time so the two
