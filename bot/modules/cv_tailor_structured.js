@@ -95,7 +95,7 @@ const numbersIn = (t) => (String(t).match(/\d[\d,]*\.?\d*%?/g) || []).map((n) =>
 const REFUSAL_RE = /\b(cannot|can't|i'm sorry|i am sorry|unable to|not able to|as an ai)\b/i;
 
 // Empty CV clichés that read as filler to a recruiter — banned from every rewrite.
-const CLICHE_BAN = 'Never use empty CV clichés such as "hardworking", "team player", "results-driven", "detail-oriented", "go-getter", "passionate", "self-starter", "dynamic", "proactive", "synergy", "proven ability", "proven track record" or "thought leader". Never use words that make a CV read as AI-written: "skilled in", "proficient in", "demonstrated", "leveraged", "spearheaded", "seamless", "robust", "fostered", "adept", "well-versed", "honed", "showcasing", "a wealth of", "extensive experience", "instrumental in", "pivotal", "meticulous", "orchestrated", "elevated", "empowered" or "cutting-edge". Write plainly, the way the candidate would, keeping their own phrasing where it already works. Vary how sentences start and how long they are: not every line should be "verb, task, result", and only mention a number where the CV gives that number. Use commas, never long dashes.';
+const CLICHE_BAN = 'Never add a result the CV does not already claim: no "improved", "increased", "reduced", "streamlined", "optimised", "enhanced", "boosted" or "significantly" unless the CV says so for that work, and never a percentage. Describe what the person did, in plain words. ' + 'Never use empty CV clichés such as "hardworking", "team player", "results-driven", "detail-oriented", "go-getter", "passionate", "self-starter", "dynamic", "proactive", "synergy", "proven ability", "proven track record" or "thought leader". Never use words that make a CV read as AI-written: "skilled in", "proficient in", "demonstrated", "leveraged", "spearheaded", "seamless", "robust", "fostered", "adept", "well-versed", "honed", "showcasing", "a wealth of", "extensive experience", "instrumental in", "pivotal", "meticulous", "orchestrated", "elevated", "empowered" or "cutting-edge". Write plainly, the way the candidate would, keeping their own phrasing where it already works. Vary how sentences start and how long they are: not every line should be "verb, task, result", and only mention a number where the CV gives that number. Use commas, never long dashes.';
 
 // Stock AI phrasing and skill-level claims. A rewrite that uses one the candidate's own CV doesn't
 // is rejected (their own words are always allowed). Same list as the website copy.
@@ -144,6 +144,91 @@ function honestHeadline(headline, cv) {
   const own = String(((cv.experience || [])[0] || {}).title || cv.subtitle || '').replace(/\s*[([].*?[)\]]\s*/g, ' ').replace(/\s{2,}/g, ' ').trim();
   if (own.length >= 3 && own.split(/\s+/).length <= 8) return own;
   return String(headline).replace(LEVEL_WORDS, ' ').replace(/\s{2,}/g, ' ').trim() || headline;
+}
+
+// ── Acronym + full name ───────────────────────────────────────────────────────
+// Recruiters and ATS search for one form or the other ("CRM" or "Customer Relationship
+// Management"). When the advert uses either form and the CV's skills have one, the other is added
+// in brackets. Same skill, two spellings: nothing new is claimed.
+const ACRONYM_PAIRS = [
+  ['CRM', 'Customer Relationship Management'], ['ERP', 'Enterprise Resource Planning'], ['NVQ', 'National Vocational Qualification'],
+  ['SQL', 'Structured Query Language'], ['KPI', 'Key Performance Indicator'], ['SLA', 'Service Level Agreement'],
+  ['AD', 'Active Directory'], ['POS', 'Point of Sale'], ['EPOS', 'Electronic Point of Sale'], ['GDPR', 'General Data Protection Regulation'],
+  ['HACCP', 'Hazard Analysis and Critical Control Points'], ['COSHH', 'Control of Substances Hazardous to Health'], ['PPE', 'Personal Protective Equipment'],
+  ['DBS', 'Disclosure and Barring Service'], ['CPR', 'Cardiopulmonary Resuscitation'], ['QA', 'Quality Assurance'], ['UAT', 'User Acceptance Testing'],
+  ['SEO', 'Search Engine Optimisation'], ['PPC', 'Pay Per Click'], ['VAT', 'Value Added Tax'], ['CSCS', 'Construction Skills Certification Scheme'],
+  ['SIA', 'Security Industry Authority'], ['HGV', 'Heavy Goods Vehicle'], ['LGV', 'Large Goods Vehicle'], ['FLT', 'Forklift Truck'],
+  ['WMS', 'Warehouse Management System'], ['CAD', 'Computer Aided Design'], ['LMS', 'Learning Management System'], ['SaaS', 'Software as a Service'],
+  ['API', 'Application Programming Interface'], ['AWS', 'Amazon Web Services'], ['GCP', 'Google Cloud Platform'], ['EHR', 'Electronic Health Record'],
+  ['SEN', 'Special Educational Needs'], ['EYFS', 'Early Years Foundation Stage'], ['IOSH', 'Institution of Occupational Safety and Health'],
+  ['MDM', 'Mobile Device Management'], ['VPN', 'Virtual Private Network'], ['HR', 'Human Resources'], ['PA', 'Personal Assistant'],
+];
+const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Pairs from the advert's keyword step (extension): a term or alt that is an acronym, with one
+// that is two or more words.
+function pairsFromKeywords(matched) {
+  const out = [];
+  for (const k of matched || []) {
+    const forms = [k && k.term, ...((k && k.alts) || [])].map((f) => String(f || '').trim()).filter(Boolean);
+    const ab = forms.find((f) => /^[A-Z][A-Za-z0-9&]{1,6}$/.test(f) && f.replace(/[^A-Z]/g, '').length >= 2);
+    const full = forms.find((f) => f.split(/\s+/).length >= 2 && f.length <= 60 && !/[()]/.test(f));
+    if (ab && full) out.push([ab, full]);
+  }
+  return out;
+}
+function pairAcronyms(skills, jdText, matched) {
+  const jd = String(jdText || '');
+  // One pair per acronym (the built-in list first); "Agreement" and "Agreements" are the same.
+  const seen = new Set();
+  const pairs = [...ACRONYM_PAIRS, ...pairsFromKeywords(matched)].filter(([ab]) => !seen.has(ab.toLowerCase()) && seen.add(ab.toLowerCase()));
+  return (skills || []).map((g) => {
+    let items = String(g.items || '');
+    for (const [ab, full] of pairs) {
+      const abRe = new RegExp('(^|[^A-Za-z0-9])' + escRe(ab) + '(?=$|[^A-Za-z0-9])');
+      const fullRe = new RegExp('\\b' + escRe(full.replace(/s$/i, '')) + 's?\\b', 'i');
+      if (!(abRe.test(jd) || fullRe.test(jd))) continue; // only what this advert asks for
+      const hasAb = abRe.test(items), hasFull = fullRe.test(items);
+      if (hasAb && !hasFull) items = items.replace(abRe, (m, pre) => `${pre}${ab} (${full})`);
+      else if (hasFull && !hasAb) items = items.replace(fullRe, (m) => `${m} (${ab})`);
+    }
+    return items === g.items ? g : { ...g, items };
+  });
+}
+
+// ── Licences and certificates first ───────────────────────────────────────────
+// When the advert mentions a licence or certificate the CV already lists, the CV's own wording of
+// it goes to the front of Core Strengths (or of the skills when there are no strengths), so it is
+// seen in the first seconds. Only items already on the CV move; nothing is added.
+const LICENCE_FAMILIES = [
+  /driv(ing|er'?s?)\s+licen[cs]e/i, /\bcscs\b/i, /\bsia\b/i, /\bnvq\b/i, /\bcomptia\b/i, /\b(hgv|lgv|c\+e)\b|\bcat(egory)? c\b/i,
+  /fork ?lift|\bflt\b|counterbalance|reach truck/i, /first aid/i, /food (hygiene|safety)/i, /\bdbs\b/i, /care certificate/i,
+  /prince ?2/i, /\bitil\b/i, /\bcipd\b/i, /\baat\b/i, /\bacca\b|\bcima\b/i, /\bipaf\b|\bpasma\b|\bsmsts\b|\bsssts\b|\bcpcs\b/i,
+  /\bnmc\b|\bhcpc\b/i, /\bcdl\b/i, /\bpmp\b/i, /\bccna\b/i, /aws certified|\baz-\d{3}\b|azure (fundamentals|administrator)/i,
+];
+function promoteLicences(out, cv, jdText) {
+  const jd = String(jdText || '');
+  const wanted = LICENCE_FAMILIES.filter((re) => re.test(jd));
+  if (!wanted.length) return out;
+  const items = [
+    ...(cv.strengths || []),
+    ...((cv.skills || []).flatMap((g) => String(g.items || '').split(/[,;•|]\s*(?![^()]*\))/))),
+    ...((cv.education || []).map((e) => e.title)),
+  ].map((t) => String(t || '').replace(/\s+/g, ' ').trim()).filter((t) => t.length >= 3 && t.length <= 70);
+  const found = [];
+  for (const re of wanted) {
+    const it = items.find((t) => re.test(t));
+    if (it && !found.some((f) => f.toLowerCase() === it.toLowerCase())) found.push(it);
+  }
+  if (!found.length) return out;
+  const isFound = (t) => found.some((f) => f.toLowerCase() === String(t || '').trim().toLowerCase());
+  if ((out.strengths || []).length) {
+    out.strengths = [...found, ...out.strengths.filter((s) => !isFound(s))].slice(0, Math.max(4, found.length));
+  } else if ((out.skills || []).length) {
+    const g = out.skills[0];
+    const rest = String(g.items || '').split(/,\s*(?![^()]*\))/).filter((t) => t.trim() && !isFound(t));
+    out.skills = [{ ...g, items: [...found, ...rest].join(', ') }, ...out.skills.slice(1)];
+  }
+  return out;
 }
 
 // ── House style ─────────────────────────────────────────────────────────────
@@ -291,6 +376,25 @@ const CLAIM_PHRASES = ['phone', 'telephone', 'live chat', 'face to face', 'in pe
   'hybrid', 'start-up', 'startup', 'agency'];
 const hasPhrase = (text, p, flags) => new RegExp('(^|[^A-Za-z0-9])' + p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![A-Za-z0-9])', flags).test(text);
 
+// Result claims with no proof ("improved efficiency", "significantly reduced wait times")
+// read as AI-written to recruiters and can't be backed up at interview. A rewrite may only
+// claim a result the person's own words already claim: each family counts as present when
+// any of its stems is in the original. "cut" is left out (a hairdresser cuts hair).
+const RESULT_CLAIMS = [
+  ['improv'], ['increas'], ['reduc', 'lower', 'decreas'], ['boost'], ['streamlin'],
+  ['optimi[sz]'], ['enhanc'], ['significant', 'substantial', 'dramatic', 'considerabl', 'measurabl'],
+  ['efficien'], ['maximi[sz]', 'minimi[sz]'], ['accelerat', 'faster', 'quicker'], ['drove', 'driving', 'drive'],
+];
+const stemIn = (text, s) => new RegExp('\\b' + s, 'i').test(text);
+function newResultClaims(originalCorpus, reworded) {
+  const out = [];
+  for (const fam of RESULT_CLAIMS) {
+    const used = fam.find((s) => stemIn(reworded, s));
+    if (used && !fam.some((s) => stemIn(originalCorpus, s))) out.push(used.replace(/\[.*\]/, 'ise'));
+  }
+  return out;
+}
+
 // Capitalised words written mid-sentence ("supported Teams users in London") are
 // names: they must appear in the CV with the same capitals ("teams" is not "Teams").
 function midSentenceNames(text) {
@@ -325,6 +429,7 @@ function newFactsIn(originalCorpus, reworded) {
   for (const tok of significantTokens(reworded)) if (!orig.has(tok)) out.push(tok);
   for (const p of CLAIM_PHRASES) if (hasPhrase(reworded, p, 'i') && !hasPhrase(originalCorpus, p, 'i')) out.push(p);
   for (const name of midSentenceNames(reworded)) if (!hasPhrase(originalCorpus, name, '')) out.push(name);
+  out.push(...newResultClaims(originalCorpus, reworded));
   return out;
 }
 function introducesNewFacts(originalCorpus, reworded) { return newFactsIn(originalCorpus, reworded).length > 0; }
@@ -626,6 +731,8 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
     out.profile = out.profile ? houseStyle(out.profile, uk) + '.' : out.profile;
     // Core strengths: the 4 that fit the advert best.
     out.strengths = rankBullets(out.strengths, jdKeywordSet(focusJD(jdText, 3000)), 0).slice(0, 4).map((s) => houseStyle(s, uk));
+    promoteLicences(out, cv, jdText);
+    out.skills = pairAcronyms(out.skills, jdText, opts.matchedKeywords);
     for (const role of out.experience) role.bullets = role.bullets.map((b) => houseStyle(b, uk));
     return t;
   };
@@ -692,4 +799,4 @@ function structuredText(t) {
   ].filter(Boolean).join('\n');
 }
 
-module.exports = { honestHeadline, tailorStructured, structuredText, _test: { relevantFirst, borrowedAdvertWords, matchCVCapitals, houseStyle, headlineFromJobTitle, unsafeRewrite, rankBullets, introducesNewFacts, isWeavable, significantTokens, originalIndex, midSentenceNames, hasPhrase, CLAIM_PHRASES } };
+module.exports = { honestHeadline, pairAcronyms, promoteLicences, tailorStructured, structuredText, _test: { relevantFirst, borrowedAdvertWords, matchCVCapitals, houseStyle, headlineFromJobTitle, unsafeRewrite, rankBullets, introducesNewFacts, isWeavable, significantTokens, originalIndex, midSentenceNames, hasPhrase, CLAIM_PHRASES } };

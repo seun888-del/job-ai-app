@@ -1100,7 +1100,8 @@ VIEWS.dashboard = async function renderDashboardView() {
     const weekAgo = Date.now() - 7 * 864e5;
     const tooFar = all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && Date.parse(j.updatedAt || 0) >= weekAgo);
     const anyExtra = Object.values(settings.extraSites || {}).some(Boolean);
-    const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra;
+    // "New: Job-AI can also apply on ..." waits until the first application has gone out too.
+    const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
     const strictNotice = (await store.get('strictNotice')) === 'show';
     const offerWider = tooFar.length >= 8 && profile.matchLevel !== 'wide' && !settings.widerOfferOff;
     // Ask for a Chrome Web Store review only once Job-AI has clearly helped: 10+ applications sent.
@@ -1344,8 +1345,9 @@ VIEWS.dashboard = async function renderDashboardView() {
       await setRegion(b.dataset.region); renderDashboard();
       regionSitesPrompt(b.dataset.region);
     }));
-    // Set up before apply-by-email existed: offer it once, so nobody misses it.
-    if (setupDone.search && !$('.welcome-overlay')) regionSitesPrompt(region, { newOnly: true });
+    // Set up before apply-by-email existed: offer it once, so nobody misses it. Only after the first
+    // application has gone out: during setup it only gets in the way of the first one.
+    if (setupDone.search && applied.length && !$('.welcome-overlay')) regionSitesPrompt(region, { newOnly: true });
     $('#dash-tailor')?.addEventListener('click', () => navigate('tailor'));
     $('#jump-agents')?.addEventListener('click', () => jumpTo($('#dash-agents')));
     if (license && license.key && !(Date.parse(settings.checkinSnoozeUntil || 0) > Date.now())) fillCheckin(license.key);
