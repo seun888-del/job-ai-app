@@ -14,12 +14,12 @@ import { AtsAgent, feedJobs, fetchJD, fillAndOpen, releaseHeld, answerHeld, skip
 import { UsajobsAgent, federalQuestionnaire } from './agents/usajobs.js';
 import { JobBankAgent, jobBankReady, JOBBANK_ORIGINS } from './agents/jobbank.js';
 import { WorkHubAgent, WORKHUB_ORIGINS } from './agents/workhub.js';
-import { connectGmail, disconnectGmail, sendGmail } from './lib/gmail.js';
+import { connectGmail, disconnectGmail, sendGmail, googleIdToken } from './lib/gmail.js';
 import { Page } from './driver/page.js';
 import { scoreJob, tailorPasted } from './agents/scorer.js';
 import { cvFromLinkedIn, LinkedInSignInNeeded, withContact } from './lib/linkedin_cv.js';
 
-const { BACKEND, headers: apiHeaders, checkLicense, askAssistant, claimSetup, sendSetupCode } = require('./shims/llm.js');
+const { BACKEND, headers: apiHeaders, checkLicense, askAssistant, claimSetup, googleSetup, sendSetupCode } = require('./shims/llm.js');
 const { importTracText } = require('../../src/services/tracImporter');
 const { readCvProfile } = require('../../src/services/cvProfile');
 
@@ -2410,14 +2410,17 @@ function codeSentMsg(r, em) {
   if (r.error === 'too_many_trials' || r.http === 429) return 'Too many tries. Wait a few minutes.';
   return 'Could not send. Check your connection and try again.';
 }
-async function claimPhoneSetup(raw, say) {
+// fetcher: "Continue with Google" passes its own request instead of a typed code.
+async function claimPhoneSetup(raw, say, fetcher) {
   {
     const code = String(raw || '').replace(/\D/g, '');
-    if (code.length !== 6) { say('The code is 6 numbers.', true); return false; }
-    say('Bringing in your setup…');
+    if (!fetcher && code.length !== 6) { say('The code is 6 numbers.', true); return false; }
+    say(fetcher ? 'Signing you in…' : 'Bringing in your setup…');
     let r;
-    try { r = await claimSetup(code); } catch (_) { say('Could not reach Job-AI. Check your connection.', true); return false; }
+    try { r = fetcher ? await fetcher() : await claimSetup(code); } catch (_) { say('Could not reach Job-AI. Check your connection.', true); return false; }
+    if (!r.ok && fetcher) { say(r.error === 'ended' ? 'Your free trial with this email has ended. Pick a plan at tryjobai.com/pricing.' : r.error === 'disposable_email' ? 'Please use your usual email account.' : r.http === 429 ? 'Too many tries. Wait a few minutes.' : 'Google sign-in did not work. Try again, or use your email.', true); return false; }
     if (!r.ok) { say(r.http === 404 ? 'That code is wrong or has run out. Ask for a new one.' : r.http === 429 ? 'Too many tries. Wait a few minutes.' : 'Could not use the code (' + r.http + ').', true); return false; }
+    if (r.email && !(await loadConfig()).profile.email) await store.patch('profile', { email: r.email });
     // Details and CV first: they are the user's own and the server has now deleted its copy.
     const got = [];
     if (r.setup && r.setup.profile) {
@@ -2675,8 +2678,9 @@ async function initOnboarding() {
     ${globalThis.__jobaiClient === 'android' ? '' : `<div class="welcome-phone" id="w-setup-box" style="text-align:left;background:var(--surface-alt,#fbf9f4);border:1px solid var(--border,#e6e1d6);border-radius:9px;padding:16px;margin:18px 0 6px">
       <div id="ws-n" style="font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--text-muted,#4a453b)">Step 1 of 4</div>
       <div id="ws-email">
-        <strong style="display:block;margin-top:4px">Start with your email</strong>
-        <span style="display:block;font-size:13.5px;color:var(--text-muted,#4a453b);margin:4px 0 10px">We'll email you a 6-digit code.</span>
+        <strong style="display:block;margin-top:4px">Sign in to start</strong>
+        <button class="secondary" id="w-google" style="width:100%;margin:10px 0 0;display:flex;align-items:center;justify-content:center;gap:10px;font-weight:600"><svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.6 5.4 2.6 13.2l7.9 6.2C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.7 6c4.5-4.2 6.9-10.3 6.9-17.7z"/><path fill="#FBBC05" d="M10.5 28.6c-.5-1.4-.8-3-.8-4.6s.3-3.2.8-4.6l-7.9-6.2C.9 16.5 0 20.1 0 24s.9 7.5 2.6 10.8l7.9-6.2z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.7-6c-2.1 1.4-4.9 2.3-8.2 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.2C6.6 42.6 14.6 48 24 48z"/></svg>Continue with Google</button>
+        <div style="display:flex;align-items:center;gap:10px;margin:12px 0 10px;font-size:12.5px;color:var(--text-muted,#4a453b)"><span style="flex:1;height:1px;background:var(--border,#e6e1d6)"></span>or use any email, we'll send you a 6-digit code<span style="flex:1;height:1px;background:var(--border,#e6e1d6)"></span></div>
         <div style="display:flex;gap:8px"><input id="w-email" type="email" autocomplete="email" placeholder="you@email.com" aria-label="Your email" style="flex:1;min-width:0"><button class="primary" id="w-send" style="white-space:nowrap">Email me a code</button></div>
         <p style="margin:8px 0 0;font-size:13px"><a href="#" id="w-havecode" class="tracker-link">Already have a code?</a></p>
       </div>
@@ -2905,6 +2909,16 @@ async function initOnboarding() {
       await loadConfig(); checkSteps();
       dismiss(); navigate('dashboard');
     };
+    const google = async () => {
+      const b = $('#w-google'); b.disabled = true;
+      let tok;
+      try { tok = await googleIdToken(); } catch (e) { b.disabled = false; setSt('#w-st', e.message, true); return; }
+      const done = await claimPhoneSetup('', (t, err) => setSt('#w-st', t, err), () => googleSetup(tok));
+      b.disabled = false;
+      if (!done) return;
+      if ((await getCvs()).length) showCheck(); else step('ws-cv');
+    };
+    $('#w-google').addEventListener('click', google);
     $('#w-send').addEventListener('click', send);
     $('#w-email').addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
     $('#w-havecode').addEventListener('click', (e) => { e.preventDefault(); $('#ws-code-sub').textContent = 'Type the 6-digit code from the Job-AI setup page or our email.'; step('ws-code'); });

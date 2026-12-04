@@ -89,6 +89,15 @@ async function claimSetup(code) {
   const body = await r.json().catch(() => ({}));
   return { ok: r.ok && !!body.license_key, http: r.status, error: body.error || '', key: body.license_key || '', setup: body.setup || null };
 }
+// "Continue with Google": same answer as claimSetup, without a code.
+async function googleSetup(idToken) {
+  const r = await fetch(`${BACKEND}/v1/setup/google`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Client': globalThis.__jobaiClient || 'extension' },
+    body: JSON.stringify({ id_token: String(idToken) }), signal: AbortSignal.timeout(30000),
+  });
+  const body = await r.json().catch(() => ({}));
+  return { ok: r.ok && !!body.license_key, http: r.status, error: body.error || '', key: body.license_key || '', setup: body.setup || null, email: body.email || '' };
+}
 async function sendSetupCode(email) {
   const r = await fetch(`${BACKEND}/v1/setup/send-code`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: String(email).trim() }), signal: AbortSignal.timeout(20000),
@@ -97,4 +106,4 @@ async function sendSetupCode(email) {
   return { ok: r.ok, http: r.status, error: body.error || '' };
 }
 
-module.exports = { BACKEND, claimSetup, sendSetupCode, llmChat, llmAvailable, checkLicense, askAssistant, headers, mode: 'hosted', isHosted: true };
+module.exports = { BACKEND, claimSetup, googleSetup, sendSetupCode, llmChat, llmAvailable, checkLicense, askAssistant, headers, mode: 'hosted', isHosted: true };

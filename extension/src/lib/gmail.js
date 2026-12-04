@@ -25,6 +25,23 @@ async function authorize({ interactive, hint }) {
   return { token, exp: Date.now() + (Number(p.get('expires_in')) || 3600) * 1000 };
 }
 
+// "Continue with Google" at setup: just who the user is (openid email), no Gmail access. Returns
+// Google's ID token, which the server checks with Google before starting the trial or signing in.
+export async function googleIdToken() {
+  const nonce = crypto.getRandomValues(new Uint32Array(4)).join('');
+  const q = new URLSearchParams({
+    client_id: CLIENT_ID, redirect_uri: redirectUri(), response_type: 'id_token',
+    scope: 'openid email', prompt: 'select_account', nonce,
+  });
+  let back;
+  try { back = await chrome.identity.launchWebAuthFlow({ url: `https://accounts.google.com/o/oauth2/v2/auth?${q}`, interactive: true }); }
+  catch (_) { throw new Error('Google sign-in was closed. Try again, or use your email.'); }
+  const p = new URLSearchParams(String(back || '').split('#')[1] || '');
+  const t = p.get('id_token');
+  if (!t) throw new Error('Google sign-in did not finish. Try again, or use your email.');
+  return t;
+}
+
 // Connect (or reconnect) from a button click. Returns { email }.
 export async function connectGmail() {
   const t = await authorize({ interactive: true });
