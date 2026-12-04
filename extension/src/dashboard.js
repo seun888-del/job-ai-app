@@ -36,9 +36,14 @@ const SETUP_URL = 'https://tryjobai.com/start?from=extension';
 const openTab = (u) => { const s = safeUrl(u); if (s) chrome.tabs.create({ url: s }); };
 
 // This install's device id (random, stays on this device). Sent with licence checks like the app.
+// A copy also goes in Chrome's synced storage, so a reinstall (which wipes local storage) gets
+// the same id back and can't start a second free trial. An existing install keeps its own id.
 async function deviceId() {
   let d = await store.get('device');
-  if (!d || !d.id) { d = { id: 'ext-' + crypto.randomUUID() }; await store.set('device', d); }
+  let synced = '';
+  try { synced = String(((await chrome.storage.sync.get('jobaiDevice')) || {}).jobaiDevice || ''); } catch (_) {}
+  if (!d || !d.id) { d = { id: /^ext-[\w-]{10,60}$/.test(synced) ? synced : 'ext-' + crypto.randomUUID() }; await store.set('device', d); }
+  if (synced !== d.id) { try { await chrome.storage.sync.set({ jobaiDevice: d.id }); } catch (_) {} }
   return d.id;
 }
 
