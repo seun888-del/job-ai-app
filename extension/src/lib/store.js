@@ -45,6 +45,16 @@ export async function addJob(job) {
     return { save: true, value: true };
   });
 }
+// Forget jobs so the agents can find them again and re-run every check (returns how many).
+export async function removeJobs(test) {
+  return withJobs((all) => {
+    const keep = all.filter((j) => !test(j));
+    const n = all.length - keep.length;
+    if (!n) return { value: 0 };
+    all.splice(0, all.length, ...keep);
+    return { save: true, value: n };
+  });
+}
 export async function updateJob(jobId, fields) {
   let applied = null;
   const r = await withJobs((all) => {

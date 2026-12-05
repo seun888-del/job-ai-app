@@ -104,7 +104,8 @@ export async function scoreJob(job, log) {
   const cv = best.cv, raw = best.raw, missing = best.missing;
   let score = best.score;
   const cvText = raw;
-  if (!best.fit.pass) {
+  // A close miss the user picked themselves ("Tailor and send") goes through the match checks.
+  if (!best.fit.pass && !job.userPicked) {
     await store.updateJob(job.jobId, { status: 'skipped', cvScore: score, reason: `Not a close enough match (${best.fit.reason})` });
     log(`Skipped: ${jobTitle} (not a close enough match, ${best.fit.reason})`); return;
   }
@@ -147,7 +148,7 @@ export async function scoreJob(job, log) {
   // Too weak even after tailoring: skip it rather than spend an application on it.
   const floor = cvScorer.sentFloor(level);
   // Federal jobs skip this: nothing is sent, the user sees the match % and decides on USAJOBS.
-  if (rescored && score < floor && job.source !== 'usajobs') {
+  if (rescored && score < floor && job.source !== 'usajobs' && !job.userPicked) {
     await store.updateJob(job.jobId, { status: 'skipped', cvScore: score, reason: `Not a close enough match (tailored CV matches ${score}%, needs ${floor}%)` });
     log(`Skipped: ${jobTitle} (tailored CV only matches ${score}%, needs ${floor}%)`); return;
   }

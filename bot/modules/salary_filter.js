@@ -1,7 +1,10 @@
 // Salary pre-filter — parse the minimum salary from a JD and compare
 // against the user's salary expectation. Returns true if acceptable.
 
-function extractMinSalary(text) {
+function extractMinSalary(text) { const r = extractSalaryRange(text); return r ? r.min : null; }
+
+// { min, max } of the first salary in the advert (max = min when only one figure is given).
+function extractSalaryRange(text) {
   if (!text) return null;
   const t = text.replace(/,/g, '');
 
@@ -21,9 +24,11 @@ function extractMinSalary(text) {
   for (const pat of patterns) {
     const m = t.match(pat);
     if (m) {
-      const raw = parseFloat(m[1]);
-      const val = (m[1].toLowerCase().endsWith('k') || raw < 1000) ? raw * 1000 : raw;
-      return val > 0 ? val : null;
+      const num = (x) => { const raw = parseFloat(x); return raw < 1000 ? raw * 1000 : raw; };
+      const min = num(m[1]);
+      if (!(min > 0)) return null;
+      const max = m[2] ? num(m[2]) : min;
+      return { min, max: max >= min ? max : min };
     }
   }
   return null;
@@ -42,11 +47,11 @@ function isAcceptable(description, salaryExpectation) {
   const minExpected = parseSalaryExpectation(salaryExpectation);
   if (!minExpected) return true; // no salary filter configured
 
-  const minOffered = extractMinSalary(description);
-  if (!minOffered) return true; // salary not stated — don't filter
+  const range = extractSalaryRange(description);
+  if (!range) return true; // salary not stated: don't filter
 
-  // Allow up to 10% below expectation to avoid rejecting slightly lower bands
-  return minOffered >= minExpected * 0.90;
+  // Judge the TOP of the band (a £28k to £34k job can pay a £32k ask), with 10% leeway.
+  return range.max >= minExpected * 0.90;
 }
 
-module.exports = { isAcceptable, extractMinSalary };
+module.exports = { isAcceptable, extractMinSalary, extractSalaryRange };

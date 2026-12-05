@@ -253,7 +253,11 @@ function filterHint(all, profile, settings) {
   const want = profile.employmentType && profile.employmentType.length ? profile.employmentType : ['full_time'];
   const wt = profile.workTypePriority && profile.workTypePriority.length ? profile.workTypePriority : ['remote', 'hybrid', 'onsite'];
   const open = (f) => !(f.key === 'contract' && want.includes('contract')) && !(f.key === 'part_time' && want.includes('part_time')) && !(f.key === 'worktype' && wt.length >= 3);
-  const rows = FILTER_FIXES.filter(open).map((f) => ({ ...f, n: all.filter((j) => j.status === 'skipped' && f.test.test(j.reason || '') && (!sent || Date.parse(j.updatedAt || 0) >= week)).length })).filter((f) => f.n > 0);
+  // Salary: one tap lowers the minimum by 15% (rounded down to the nearest thousand).
+  const minNow = parseInt(String(profile.salaryExpectation || '').replace(/[^0-9]/g, ''), 10) || 0;
+  const minTo = Math.floor((minNow * 0.85) / 1000) * 1000;
+  const sym = ['us', 'ca'].includes(settings.region) ? '$' : '£';
+  const rows = FILTER_FIXES.filter(open).filter((f) => f.key !== 'salary' || minTo >= 10000).map((f) => ({ ...f, ...(f.key === 'salary' ? { button: `Include jobs from ${sym}${minTo.toLocaleString('en-GB')}`, to: minTo } : {}), n: all.filter((j) => j.status === 'skipped' && f.test.test(j.reason || '') && (!sent || Date.parse(j.updatedAt || 0) >= week)).length })).filter((f) => f.n > 0);
   const total = rows.reduce((s, f) => s + f.n, 0);
   return total >= (sent ? 25 : 10) ? { total, sent, rows: rows.sort((a, b) => b.n - a.n).slice(0, 3) } : null;
 }
@@ -263,12 +267,14 @@ function filterHintHtml(fh) {
   return `<div class="card filter-hint-card" style="border:1.5px solid var(--accent, #2563eb)">
     <h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">Your settings skipped ${fh.total} jobs${fh.sent ? ' this week' : ''}</h3>
     <p class="card-hint" style="margin:0 0 12px">${fh.sent ? 'Applications are going out, but your settings are ruling out a lot of jobs.' : 'Nothing has been sent yet.'} Skipped: ${list}. Would you take any? Allow them and it checks again.</p>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${fh.rows.map((r) => `<button class="primary fh-fix" data-fix="${r.key}" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">${r.button}</button>`).join('')}<button class="secondary" id="fh-hide" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Keep my settings</button></div></div>`;
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${fh.rows.map((r) => `<button class="primary fh-fix" data-fix="${r.key}"${r.to ? ` data-to="${r.to}"` : ''} style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">${r.button}</button>`).join('')}<button class="secondary" id="fh-hide" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Keep my settings</button></div></div>`;
 }
-async function widenFilter(key) {
-  if (key === 'salary') return navigate('personal'); // the minimum salary field is on Your details
+async function widenFilter(key, to) {
   const p = await store.get('profile');
-  if (key === 'contract' || key === 'part_time') {
+  if (key === 'salary') {
+    if (!(to >= 10000)) return navigate('personal'); // the minimum salary field is on Your details
+    await store.patch('profile', { salaryExpectation: String(to) });
+  } else if (key === 'contract' || key === 'part_time') {
     const want = new Set(p.employmentType && p.employmentType.length ? p.employmentType : ['full_time']);
     want.add(key);
     await store.patch('profile', { employmentType: [...want] });
@@ -278,7 +284,9 @@ async function widenFilter(key) {
   // Only jobs whose advert was saved can be checked again; the agents re-run every filter on them.
   const again = (await store.jobs()).filter((j) => j.status === 'skipped' && f.test.test(j.reason || '') && j.description);
   for (const j of again) await store.updateJob(j.jobId, { status: 'pending', reason: null, retryCount: 0 });
-  store.log(`Settings widened: ${again.length} skipped job(s) will be checked again.`);
+  // Skipped before the advert was saved: forget them, so the agents find them again and re-check.
+  const gone = await store.removeJobs((j) => j.status === 'skipped' && f.test.test(j.reason || '') && !j.description);
+  store.log(`Settings widened: ${again.length + gone} skipped job(s) will be checked again.`);
   VIEWS.dashboard();
 }
 
@@ -1023,6 +1031,46 @@ function buildApplicationsGraph(all, N = 14) {
 
 let dashBusy = false, dashAgain = false, noticeCheckAt = 0;
 const NOTICE_BTN = { nhs_submit: 'Turn on Submit for me', open_search: 'Open Search preferences', open_trac: 'Open NHS details', start: 'Start applying' };
+// ── Getting the first applications out ─────────────────────────────────────
+// Once: jobs skipped as "No sponsorship offered" before the extension checked the UK sponsor
+// register. Those from employers on the register are forgotten, so the agents find them again
+// and check them properly.
+async function recheckSponsorSkips(settings) {
+  if (settings.sponsorRecheckDone) return;
+  const lic = await store.get('license');
+  if (!lic || !lic.key) return;
+  const isSkip = (j) => j.status === 'skipped' && j.reason === 'No sponsorship offered' && j.company;
+  const companies = [...new Set((await store.jobs()).filter(isSkip).map((j) => String(j.company).trim()))];
+  const yes = new Set();
+  for (let i = 0; i < companies.length; i += 500) {
+    try {
+      const r = await fetch(`${BACKEND}/v1/sponsors/check-many`, { method: 'POST', headers: { ...apiHeaders(lic.key), 'Content-Type': 'application/json' }, body: JSON.stringify({ companies: companies.slice(i, i + 500) }), signal: AbortSignal.timeout(20000) });
+      if (!r.ok) return; // try again next time
+      for (const c of (await r.json()).licensed || []) yes.add(c);
+    } catch (_) { return; }
+  }
+  await store.patch('settings', { sponsorRecheckDone: true });
+  if (!yes.size) return;
+  const n = await store.removeJobs((j) => isSkip(j) && yes.has(String(j.company).trim()));
+  if (n) store.log(`${n} skipped job${n === 1 ? ' is' : 's are'} from employers on the UK sponsor register. Job-AI will check ${n === 1 ? 'it' : 'them'} again.`);
+}
+
+// Nothing sent 24 hours after the first Start: add up to 3 related job titles by itself (once),
+// so the next round has more jobs to check. The user sees it in the log and on the card.
+async function rescueTitles(profile, settings, region) {
+  if (settings.rescueTitlesAt || !(profile.searchTerms || []).length) return;
+  const cc = region === 'us' ? 'US' : region === 'ca' ? 'CA' : 'GB';
+  const have = new Set(profile.searchTerms.map((t) => t.toLowerCase()));
+  const res = await Promise.all(profile.searchTerms.slice(0, 3).map((t) => fetch(`${BACKEND}/jobs/titles.json?country=${cc}&q=${encodeURIComponent(t)}`, { signal: AbortSignal.timeout(10000) }).then((r) => r.json()).catch(() => null)));
+  if (res.every((r) => !r)) return; // offline: try again later
+  const add = [...new Set(res.flatMap((r) => (r && r.titles) || []))].filter((t) => !have.has(t.toLowerCase())).slice(0, 3);
+  await store.patch('settings', { rescueTitlesAt: new Date().toISOString(), rescueTitles: add });
+  if (!add.length) return;
+  await store.patch('profile', { searchTerms: [...profile.searchTerms, ...add].slice(0, 40) });
+  await loadConfig();
+  store.log(`Nothing sent yet, so Job-AI added ${add.length} related job title${add.length === 1 ? '' : 's'}: ${add.join(', ')}. Remove any you don't want in Search preferences.`);
+}
+
 VIEWS.dashboard = async function renderDashboardView() {
   // A redraw asked for mid-redraw runs once more afterwards, so a change is never left unshown.
   if (dashBusy) { dashAgain = true; return; } dashBusy = true;
@@ -1056,6 +1104,14 @@ VIEWS.dashboard = async function renderDashboardView() {
     const foundWeek = all.filter((j) => Date.parse(j.updatedAt || j.appliedAt || 0) >= weekAgoF).length;
     // The first 5 applications after the first Start: a live "Application 3 of 5 sent" card.
     const firstStartAt = await store.get('firstStartAt');
+    const realSent = applied.filter((j) => !j.manual && j.source !== 'usajobs').length;
+    const hoursIn = firstStartAt ? (Date.now() - firstStartAt) / 3600e3 : 0;
+    if (cfg.APPLICANT.seekSponsorship) recheckSponsorSkips(settings).catch(() => {});
+    if (!realSent && hoursIn >= 24) rescueTitles(profile, settings, region).catch(() => {});
+    // 48 hours and still nothing sent: the closest jobs it skipped, to send with one tap.
+    const nearest = !realSent && hoursIn >= 48 && !settings.nearestOff
+      ? all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && j.description && j.source !== 'usajobs')
+        .sort((a, b) => (b.cvScore || 0) - (a.cvScore || 0)).slice(0, 3) : [];
     const fewJobs = !fh && hasLicence && region !== 'ca' && all.length > 0 && foundWeek < 20 && (profile.searchTerms || []).length > 0
       && (!settings.fewJobsSnoozeUntil || Date.now() > Date.parse(settings.fewJobsSnoozeUntil));
     // Trial days left (null when not on a trial), and a trial or plan that has run out.
@@ -1215,6 +1271,10 @@ VIEWS.dashboard = async function renderDashboardView() {
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="primary" id="do-fix" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Add the missing answers</button><button class="secondary" id="do-show" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Open the first one on Trac</button><button class="secondary" id="do-list" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">See them all</button><button class="welcome-skip-link" id="do-no">Later</button></div></div>` : ''}
       <div id="checkin-slot"></div>
       ${filterHintHtml(fh)}
+      ${nearest.length ? `<div class="card first-five-card" id="nearest">
+        <div class="ff-top"><strong>Nothing sent yet. These came closest</strong><span>Job-AI skipped them as not quite a close enough match. Pick any you'd like it to tailor your CV for and send.</span></div>
+        <ol class="ff-list" style="margin-top:12px">${nearest.map((j) => `<li><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small><button class="secondary near-send" data-id="${esc(j.jobId)}" style="margin:0 0 0 auto;padding:6px 12px;font-size:13px;height:auto">Tailor and send</button></li>`).join('')}</ol>
+        <div class="fj-actions"><button class="welcome-skip-link" id="near-no">Not now</button></div></div>` : ''}
       ${fewJobs ? `<div class="card few-jobs-card" id="few-jobs"><div class="fj-top"><div><strong>Only ${foundWeek} job${foundWeek === 1 ? '' : 's'} found this week</strong><span>Add a few related titles and Job-AI can find far more to apply for.</span></div><button class="welcome-skip-link" id="fj-no">Not now</button></div>
         <div class="fj-chips" id="fj-chips"><span class="fj-load">Finding related titles…</span></div>
         <div class="fj-actions"><button class="primary" id="fj-add" disabled>Add titles</button>${profile.matchLevel !== 'wide' ? '<button class="secondary" id="fj-wide">Use a wider match</button>' : ''}<span class="status-msg" id="fj-st"></span></div></div>` : ''}
@@ -1458,7 +1518,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     }));
     $$('.open-url, .nhs-open').forEach((b) => b.addEventListener('click', () => openTab(b.dataset.url)));
     $('#nl-setup')?.addEventListener('click', openSetup);
-    for (const b of $$('.fh-fix')) b.addEventListener('click', () => { b.disabled = true; widenFilter(b.dataset.fix); });
+    for (const b of $$('.fh-fix')) b.addEventListener('click', () => { b.disabled = true; widenFilter(b.dataset.fix, parseInt(b.dataset.to || '0', 10)); });
     $('#fh-hide')?.addEventListener('click', async () => { await store.patch('settings', { filterHintHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
     $('#so-yes')?.addEventListener('click', async () => {
       const s = await store.get('settings');
@@ -1472,6 +1532,13 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#do-no')?.addEventListener('click', async () => { await store.patch('settings', { draftOfferHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
     $('#so-no')?.addEventListener('click', async () => { await store.patch('settings', { submitOfferHiddenAt: new Date().toISOString() }); VIEWS.dashboard(); });
     $('#keep-jobai')?.addEventListener('click', () => openTab(`https://tryjobai.com/pricing?lk=${encodeURIComponent(license.key)}&utm_source=extension&utm_campaign=${license.status === 'setup' ? 'after_setup' : ended ? 'trial_ended' : 'trial_ending'}`));
+    for (const b of $$('.near-send')) b.addEventListener('click', async () => {
+      b.disabled = true; b.textContent = 'Queued';
+      await store.updateJob(b.dataset.id, { status: 'pending', reason: null, retryCount: 0, userPicked: true });
+      store.log('You picked a close match: Job-AI will tailor your CV for it and send it on the next round.');
+      if (!anyRunning()) b.textContent = 'Queued. Press Start applying';
+    });
+    $('#near-no')?.addEventListener('click', async () => { await store.patch('settings', { nearestOff: true }); VIEWS.dashboard(); });
     $('#wider-yes')?.addEventListener('click', async () => {
       // Wider from now on, and this week's close misses get checked again.
       await store.patch('profile', { matchLevel: 'wide', minScore: null });
