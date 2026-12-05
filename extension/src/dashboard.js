@@ -1623,7 +1623,7 @@ async function downloadCv(jobId) {
   let bytes; try { bytes = vfs.readFileSync(j.cvPath); } catch (_) { alert('That resume is no longer on this device.'); return; }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-  a.download = String(j.cvPath).split('/').pop() || 'Federal_Resume.pdf';
+  a.download = String(j.cvPath).split('/').pop() || 'Federal-Resume.pdf';
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
@@ -1972,7 +1972,7 @@ VIEWS.tailor = async function renderTailor() {
     $('#tl-open').onclick = async () => { const b = await blob(); if (b) window.open(URL.createObjectURL(b), '_blank'); };
     $('#tl-dl').onclick = async () => {
       const b = await blob(); if (!b) return;
-      const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = r.fileName || 'Tailored_CV.pdf';
+      const a = document.createElement('a'); a.href = URL.createObjectURL(b); a.download = r.fileName || 'Tailored-CV.pdf';
       document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000);
     };
     $('#tl-copy')?.addEventListener('click', (e) => navigator.clipboard.writeText(r.coverLetter).then(() => { e.target.textContent = 'Copied'; setTimeout(() => { e.target.textContent = 'Copy cover letter'; }, 1500); }).catch(() => {}));
