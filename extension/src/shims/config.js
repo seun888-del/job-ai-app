@@ -89,7 +89,7 @@ const cfg = {
     if (mv.on && now >= 10000) {
       const uplift = Math.min(100, Math.max(5, Number(mv.uplift) || 15));
       const employer = String(mv.employer || '').trim();
-      cfg.MOVE = { on: true, current: now, uplift, min: Math.round(now * (1 + uplift / 100)), monthly: Math.min(30, Math.max(1, Number(mv.monthly) || 8)), employer };
+      cfg.MOVE = { on: true, current: now, uplift, min: Math.round(now * (1 + uplift / 100)), monthly: Math.min(30, Math.max(1, Number(mv.monthly) || 8)), employer, allowNoSalary: !!mv.allowNoSalary };
       if (employer.length >= 3) cfg.COMPANY_BLOCKLIST = [...cfg.COMPANY_BLOCKLIST, employer.toLowerCase()];
     } else cfg.MOVE = { on: false };
     const full = `${first} ${last}`.trim();

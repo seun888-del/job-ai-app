@@ -8,6 +8,7 @@ const key = () => globalThis.__jobaiLicense || '';
 function headers(k = key()) {
   const h = { Authorization: `Bearer ${k}`, 'X-Client': 'extension' };
   if (globalThis.__jobaiDevice) h['X-Machine-Id'] = globalThis.__jobaiDevice;
+  try { h['X-Ext-Version'] = chrome.runtime.getManifest().version; } catch (_) {}
   return h;
 }
 

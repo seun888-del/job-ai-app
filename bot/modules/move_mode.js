@@ -38,7 +38,7 @@ function check(move, job, { us = false } = {}) {
   const co = bare(job.company), emp = bare(move.employer);
   if (emp.length >= 3 && co.length >= 3 && (co.includes(emp) || emp.includes(co))) return 'Your current employer';
   const top = topPay(job, { us });
-  if (!top) return 'No salary shown (you only move for more money)';
+  if (!top) return move.allowNoSalary ? '' : 'No salary shown (you only move for more money)';
   if (top < move.min) return `Pays under ${us ? '$' : '£'}${move.min.toLocaleString('en-GB')} (${move.uplift}% more than you)`;
   return '';
 }

@@ -244,7 +244,24 @@ const FILTER_FIXES = [
   { key: 'part_time', test: /^part-time role/i, label: 'part-time', button: 'Allow part-time' },
   { key: 'worktype', test: /^work type \(/i, label: 'not remote', button: 'Allow hybrid and on-site' },
   { key: 'salary', test: /^below your salary expectation/i, label: 'below your minimum salary', button: 'Change my minimum salary' },
+  { key: 'no_salary', test: /^No salary shown \(you only move/i, label: 'no salary shown', button: 'Include jobs with no salary shown' },
+  // Only from a server notice (remote-only users who would take hybrid but not on-site).
+  { key: 'hybrid', test: /^work type \(hybrid/i, label: 'hybrid', button: 'Allow hybrid', card: false },
 ];
+// What each one-tap change did, for the "Changed ... Undo" line.
+const WIDEN_DONE = { contract: 'Contract and fixed-term jobs are now included', part_time: 'Part-time jobs are now included', worktype: 'Hybrid and on-site jobs are now included', hybrid: 'Hybrid jobs are now included', no_salary: 'Jobs with no salary shown are now included' };
+const WIDEN_FIELDS = ['salaryExpectation', 'employmentType', 'workTypePriority', 'moveForMore', 'searchTerms'];
+// The one setting each change touched (Undo puts back only that one).
+const WIDEN_FIELD = { salary: 'salaryExpectation', contract: 'employmentType', part_time: 'employmentType', worktype: 'workTypePriority', hybrid: 'workTypePriority', no_salary: 'moveForMore', titles: 'searchTerms' };
+// Keep the settings from before a one-tap change, so Undo can put them back.
+async function rememberForUndo(kind, text, profile) {
+  const before = {}; for (const k of WIDEN_FIELDS) before[k] = profile[k] === undefined ? null : profile[k];
+  await store.patch('settings', { widenUndo: { kind, text, before, at: new Date().toISOString() } });
+}
+// Tell the backend what the user chose on a card it sent, so it never sends that card again.
+function ackNotice(id, choice) {
+  store.get('license').then((lic) => { if (lic && lic.key && id) fetch(`${BACKEND}/v1/notice/ack`, { method: 'POST', headers: { ...apiHeaders(lic.key), 'Content-Type': 'application/json' }, body: JSON.stringify({ id, choice }), signal: AbortSignal.timeout(10000) }).catch(() => {}); }).catch(() => {});
+}
 function filterHint(all, profile, settings) {
   const since = Date.now() - 2 * 864e5, week = Date.now() - 7 * 864e5;
   // Nothing sent in 2 days: any skips count. Jobs going out: only this week's, and a higher bar.
@@ -252,7 +269,8 @@ function filterHint(all, profile, settings) {
   if (Date.parse(settings.filterHintHiddenAt || 0) > Date.now() - 3 * 864e5) return null;
   const want = profile.employmentType && profile.employmentType.length ? profile.employmentType : ['full_time'];
   const wt = profile.workTypePriority && profile.workTypePriority.length ? profile.workTypePriority : ['remote', 'hybrid', 'onsite'];
-  const open = (f) => !(f.key === 'contract' && want.includes('contract')) && !(f.key === 'part_time' && want.includes('part_time')) && !(f.key === 'worktype' && wt.length >= 3);
+  const mv = profile.moveForMore || {};
+  const open = (f) => f.card !== false && !(f.key === 'contract' && want.includes('contract')) && !(f.key === 'part_time' && want.includes('part_time')) && !(f.key === 'worktype' && wt.length >= 3) && !(f.key === 'no_salary' && (!mv.on || mv.allowNoSalary));
   // Salary: one tap lowers the minimum by 15% (rounded down to the nearest thousand).
   const minNow = parseInt(String(profile.salaryExpectation || '').replace(/[^0-9]/g, ''), 10) || 0;
   const minTo = Math.floor((minNow * 0.85) / 1000) * 1000;
@@ -271,14 +289,23 @@ function filterHintHtml(fh) {
 }
 async function widenFilter(key, to) {
   const p = await store.get('profile');
+  const sym = ['us', 'ca'].includes(((await store.get('settings')) || {}).region) ? '$' : '£';
   if (key === 'salary') {
     if (!(to >= 10000)) return navigate('personal'); // the minimum salary field is on Your details
+    await rememberForUndo('salary', `Minimum salary is now ${sym}${Number(to).toLocaleString('en-GB')}`, p);
     await store.patch('profile', { salaryExpectation: String(to) });
-  } else if (key === 'contract' || key === 'part_time') {
-    const want = new Set(p.employmentType && p.employmentType.length ? p.employmentType : ['full_time']);
-    want.add(key);
-    await store.patch('profile', { employmentType: [...want] });
-  } else if (key === 'worktype') await store.patch('profile', { workTypePriority: ['remote', 'hybrid', 'onsite'] });
+  } else {
+    await rememberForUndo(key, WIDEN_DONE[key] || 'Settings widened', p);
+    if (key === 'contract' || key === 'part_time') {
+      const want = new Set(p.employmentType && p.employmentType.length ? p.employmentType : ['full_time']);
+      want.add(key);
+      await store.patch('profile', { employmentType: [...want] });
+    } else if (key === 'worktype') await store.patch('profile', { workTypePriority: ['remote', 'hybrid', 'onsite'] });
+    else if (key === 'hybrid') {
+      const wt = p.workTypePriority && p.workTypePriority.length ? p.workTypePriority : ['remote', 'hybrid', 'onsite'];
+      await store.patch('profile', { workTypePriority: wt.includes('hybrid') ? wt : [...wt, 'hybrid'] });
+    } else if (key === 'no_salary') await store.patch('profile', { moveForMore: { ...(p.moveForMore || {}), allowNoSalary: true } });
+  }
   await loadConfig();
   const f = FILTER_FIXES.find((x) => x.key === key);
   // Only jobs whose advert was saved can be checked again; the agents re-run every filter on them.
@@ -1030,7 +1057,9 @@ function buildApplicationsGraph(all, N = 14) {
 }
 
 let dashBusy = false, dashAgain = false, noticeCheckAt = 0;
-const NOTICE_BTN = { nhs_submit: 'Turn on Submit for me', open_search: 'Open Search preferences', open_trac: 'Open NHS details', start: 'Start applying' };
+const NOTICE_BTN = { nhs_submit: 'Turn on Submit for me', open_search: 'Open Search preferences', open_trac: 'Open NHS details', start: 'Start applying', relax_salary: 'Include them', allow_no_salary: 'Include them', allow_fixed_term: 'Include them', allow_hybrid: 'Include hybrid', allow_worktype: 'Include them', add_titles: 'Add titles' };
+// One-tap changes a server card may ask for (each can be undone from the Dashboard).
+const NOTICE_WIDEN = { allow_no_salary: 'no_salary', allow_fixed_term: 'contract', allow_hybrid: 'hybrid', allow_worktype: 'worktype' };
 // ── Getting the first applications out ─────────────────────────────────────
 // Once: jobs skipped as "No sponsorship offered" before the extension checked the UK sponsor
 // register. Those from employers on the register are forgotten, so the agents find them again
@@ -1057,18 +1086,22 @@ async function recheckSponsorSkips(settings) {
 
 // Nothing sent 24 hours after the first Start: add up to 3 related job titles by itself (once),
 // so the next round has more jobs to check. The user sees it in the log and on the card.
-async function rescueTitles(profile, settings, region) {
-  if (settings.rescueTitlesAt || !(profile.searchTerms || []).length) return;
+// why: 'none' (nothing sent yet), 'week' (nothing sent this week), 'asked' (the user tapped Add titles).
+async function rescueTitles(profile, settings, region, why = 'none') {
+  if ((settings.rescueTitlesAt && why !== 'asked') || !(profile.searchTerms || []).length) return 0;
   const cc = region === 'us' ? 'US' : region === 'ca' ? 'CA' : 'GB';
   const have = new Set(profile.searchTerms.map((t) => t.toLowerCase()));
   const res = await Promise.all(profile.searchTerms.slice(0, 3).map((t) => fetch(`${BACKEND}/jobs/titles.json?country=${cc}&q=${encodeURIComponent(t)}`, { signal: AbortSignal.timeout(10000) }).then((r) => r.json()).catch(() => null)));
-  if (res.every((r) => !r)) return; // offline: try again later
+  if (res.every((r) => !r)) return 0; // offline: try again later
   const add = [...new Set(res.flatMap((r) => (r && r.titles) || []))].filter((t) => !have.has(t.toLowerCase())).slice(0, 3);
   await store.patch('settings', { rescueTitlesAt: new Date().toISOString(), rescueTitles: add });
-  if (!add.length) return;
+  if (!add.length) return 0;
+  await rememberForUndo('titles', `Added related job titles: ${add.join(', ')}`, profile);
   await store.patch('profile', { searchTerms: [...profile.searchTerms, ...add].slice(0, 40) });
   await loadConfig();
-  store.log(`Nothing sent yet, so Job-AI added ${add.length} related job title${add.length === 1 ? '' : 's'}: ${add.join(', ')}. Remove any you don't want in Search preferences.`);
+  const lead = why === 'asked' ? 'Job-AI added' : `Nothing sent ${why === 'week' ? 'this week' : 'yet'}, so Job-AI added`;
+  store.log(`${lead} ${add.length} related job title${add.length === 1 ? '' : 's'}: ${add.join(', ')}. Remove any you don't want in Search preferences.`);
+  return add.length;
 }
 
 VIEWS.dashboard = async function renderDashboardView() {
@@ -1107,9 +1140,16 @@ VIEWS.dashboard = async function renderDashboardView() {
     const realSent = applied.filter((j) => !j.manual && j.source !== 'usajobs').length;
     const hoursIn = firstStartAt ? (Date.now() - firstStartAt) / 3600e3 : 0;
     if (cfg.APPLICANT.seekSponsorship) recheckSponsorSkips(settings).catch(() => {});
+    // People who have sent before but nothing this week, while the agents are checking jobs
+    // (10+ skipped this week): the same help as a new user with nothing sent.
+    const wk = Date.now() - 7 * 864e5;
+    const sent7 = applied.filter((j) => !j.manual && j.source !== 'usajobs' && Date.parse(j.appliedAt || j.updatedAt || 0) >= wk).length;
+    const checked7 = all.filter((j) => j.status === 'skipped' && Date.parse(j.updatedAt || 0) >= wk).length;
+    const stalled = realSent > 0 && !sent7 && checked7 >= 10;
     if (!realSent && hoursIn >= 24) rescueTitles(profile, settings, region).catch(() => {});
-    // 48 hours and still nothing sent: the closest jobs it skipped, to send with one tap.
-    const nearest = !realSent && hoursIn >= 48 && !settings.nearestOff
+    else if (stalled) rescueTitles(profile, settings, region, 'week').catch(() => {});
+    // 48 hours and still nothing sent (or nothing this week): the closest jobs it skipped, to send with one tap.
+    const nearest = ((!realSent && hoursIn >= 48) || stalled) && !settings.nearestOff && !(Date.parse(settings.nearestSnoozeAt || 0) > wk)
       ? all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && j.description && j.source !== 'usajobs')
         .sort((a, b) => (b.cvScore || 0) - (a.cvScore || 0)).slice(0, 3) : [];
     const fewJobs = !fh && hasLicence && region !== 'ca' && all.length > 0 && foundWeek < 20 && (profile.searchTerms || []).length > 0
@@ -1164,6 +1204,8 @@ VIEWS.dashboard = async function renderDashboardView() {
     // "New: Job-AI can also apply on ..." waits until the first application has gone out too.
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
     const strictNotice = (await store.get('strictNotice')) === 'show';
+    // The last one-tap change (from a card or by itself), with Undo, for 3 days.
+    const widenUndo = settings.widenUndo && Date.parse(settings.widenUndo.at || 0) > Date.now() - 3 * 864e5 ? settings.widenUndo : null;
     const offerWider = tooFar.length >= 8 && profile.matchLevel !== 'wide' && !settings.widerOfferOff;
     // Ask for a Chrome Web Store review only once Job-AI has clearly helped: 10+ applications sent.
     // "Not now" asks again in 14 days, at most twice; a click on Leave a review never asks again.
@@ -1256,6 +1298,7 @@ VIEWS.dashboard = async function renderDashboardView() {
         : `<div class="no-license-banner"><span>Set up Job-AI to run the Agents. It takes a few minutes.</span><button class="no-license-cta" id="nl-setup">Set up Job-AI →</button></div>`}
 
       ${userNotice ? `<div class="card user-notice" id="user-notice"><div class="un-text"><strong>${esc(userNotice.title)}</strong><span>${esc(userNotice.body)}</span></div><div class="un-actions">${userNotice.action !== 'none' ? `<button class="primary" id="un-go">${esc(userNotice.button || NOTICE_BTN[userNotice.action] || 'Go')}</button>` : ''}<button class="welcome-skip-link" id="un-no">${userNotice.action === 'none' ? 'Got it' : 'Not now'}</button></div></div>` : ''}
+      ${widenUndo ? `<div class="no-license-banner" id="widen-undo"><span><strong>${esc(widenUndo.text)}.</strong> Every job still has to fit your CV.</span><span style="display:flex;gap:8px"><button class="welcome-skip-link" id="wu-ok">OK</button><button class="welcome-skip-link" id="wu-undo">Undo</button></span></div>` : ''}
       ${strictNotice ? `<div class="no-license-banner"><span><strong>We widened your match a little.</strong> "Very close matches only" was skipping most jobs, so Job-AI now uses the normal check. Every job still has to fit your CV.</span><span style="display:flex;gap:8px"><button class="welcome-skip-link" id="strict-ok">OK</button><button class="welcome-skip-link" id="strict-undo">Keep close matches only</button></span></div>` : ''}
       ${extraNotice ? `<div class="no-license-banner"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
@@ -1272,7 +1315,7 @@ VIEWS.dashboard = async function renderDashboardView() {
       <div id="checkin-slot"></div>
       ${filterHintHtml(fh)}
       ${nearest.length ? `<div class="card first-five-card" id="nearest">
-        <div class="ff-top"><strong>Nothing sent yet. These came closest</strong><span>Job-AI skipped them as not quite a close enough match. Pick any you'd like it to tailor your CV for and send.</span></div>
+        <div class="ff-top"><strong>Nothing sent ${realSent ? 'this week' : 'yet'}. These came closest</strong><span>Job-AI skipped them as not quite a close enough match. Pick any you'd like it to tailor your CV for and send.</span></div>
         <ol class="ff-list" style="margin-top:12px">${nearest.map((j) => `<li><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small><button class="secondary near-send" data-id="${esc(j.jobId)}" style="margin:0 0 0 auto;padding:6px 12px;font-size:13px;height:auto">Tailor and send</button></li>`).join('')}</ol>
         <div class="fj-actions"><button class="welcome-skip-link" id="near-no">Not now</button></div></div>` : ''}
       ${fewJobs ? `<div class="card few-jobs-card" id="few-jobs"><div class="fj-top"><div><strong>Only ${foundWeek} job${foundWeek === 1 ? '' : 's'} found this week</strong><span>Add a few related titles and Job-AI can find far more to apply for.</span></div><button class="welcome-skip-link" id="fj-no">Not now</button></div>
@@ -1423,10 +1466,23 @@ VIEWS.dashboard = async function renderDashboardView() {
     }
     if (userNotice) {
       const done = async () => { const st = await store.get('settings'); await store.patch('settings', { noticeDone: { ...(st.noticeDone || {}), [userNotice.id]: true } }); };
-      $('#un-no')?.addEventListener('click', async () => { await done(); VIEWS.dashboard(); });
+      $('#un-no')?.addEventListener('click', async () => { await done(); ackNotice(userNotice.id, 'no'); VIEWS.dashboard(); });
       $('#un-go')?.addEventListener('click', async () => {
         await done();
+        ackNotice(userNotice.id, 'yes');
         const a = userNotice.action;
+        if (NOTICE_WIDEN[a]) { await widenFilter(NOTICE_WIDEN[a]); return; }
+        if (a === 'relax_salary') {
+          const min = parseInt(String(profile.salaryExpectation || '').replace(/[^0-9]/g, ''), 10) || 0;
+          const to = Math.floor((min * 0.85) / 1000) * 1000;
+          if (to >= 10000) { await widenFilter('salary', to); return; }
+          return navigate('personal');
+        }
+        if (a === 'add_titles') {
+          const n = await rescueTitles(await store.get('profile'), await store.get('settings'), region, 'asked').catch(() => 0);
+          if (!n) store.log('No new related job titles were found. You can add titles in Search preferences.');
+          VIEWS.dashboard(); return;
+        }
         if (a === 'nhs_submit') { const st = await store.get('settings'); await store.patch('settings', { autoSubmit: { ...(st.autoSubmit || {}), trac: true }, tracSubmitChosen: true, nhsAskDone: true }); store.log('Submit for me is on for NHS: finished applications go out on the next round.'); VIEWS.dashboard(); }
         else if (a === 'open_search') navigate('search');
         else if (a === 'open_trac') navigate('trac-details');
@@ -1538,7 +1594,8 @@ VIEWS.dashboard = async function renderDashboardView() {
       store.log('You picked a close match: Job-AI will tailor your CV for it and send it on the next round.');
       if (!anyRunning()) b.textContent = 'Queued. Press Start applying';
     });
-    $('#near-no')?.addEventListener('click', async () => { await store.patch('settings', { nearestOff: true }); VIEWS.dashboard(); });
+    // Not now: never again for someone with nothing sent; a week's rest for someone who has sent before.
+    $('#near-no')?.addEventListener('click', async () => { await store.patch('settings', realSent ? { nearestSnoozeAt: new Date().toISOString() } : { nearestOff: true }); VIEWS.dashboard(); });
     $('#wider-yes')?.addEventListener('click', async () => {
       // Wider from now on, and this week's close misses get checked again.
       await store.patch('profile', { matchLevel: 'wide', minScore: null });
@@ -1552,6 +1609,19 @@ VIEWS.dashboard = async function renderDashboardView() {
       if (h) { h.closest('.card').scrollIntoView({ behavior: 'smooth', block: 'center' }); h.closest('.card').style.outline = '2px solid var(--accent, #2563eb)'; }
     });
     $('#strict-ok')?.addEventListener('click', async () => { await store.set('strictNotice', 'done'); renderDashboard(); });
+    $('#wu-ok')?.addEventListener('click', async () => { await store.patch('settings', { widenUndo: null }); VIEWS.dashboard(); });
+    $('#wu-undo')?.addEventListener('click', async () => {
+      const u = (await store.get('settings')).widenUndo; if (!u) return;
+      const field = WIDEN_FIELD[u.kind]; if (!field) return;
+      const b = (u.before || {})[field];
+      const back = { [field]: b === null || b === undefined ? undefined : b };
+      await store.patch('profile', back);
+      await store.patch('settings', { widenUndo: null });
+      await loadConfig();
+      store.log(`Undone: ${u.text}. Your earlier settings are back.`);
+      ackNotice(`undo_${u.kind}`, 'undo');
+      VIEWS.dashboard();
+    });
     $('#strict-undo')?.addEventListener('click', async () => { await store.patch('profile', { matchLevel: 'strict', minScore: null }); await store.set('strictNotice', 'done'); await loadConfig(); renderDashboard(); });
     $('#extra-no')?.addEventListener('click', async () => { await store.set('extraNotice', 'done'); renderDashboard(); });
     $('#wider-no')?.addEventListener('click', async () => { await store.patch('settings', { widerOfferOff: true }); renderDashboard(); });
