@@ -153,6 +153,8 @@ function isDateLine(line) {
 // Only when the line ENDS in a date range and the part before it splits into a short title and a
 // company, so an ordinary sentence that mentions a year is never taken for a job.
 const DATE_TAIL = new RegExp(`[\\s,(|]*((?:(?:${MONTHS}|${MONTH_ABBR})\\.?\\s+)?(?:19|20)\\d{2}\\s*(?:-|–|—|to|until)\\s*(?:(?:(?:${MONTHS}|${MONTH_ABBR})\\.?\\s+)?(?:19|20)\\d{2}|Present|Current|Now|Date))\\s*\\)?\\s*$`, 'i');
+// One date after a separator, e.g. "Budget App | 2024" or "Hackathon (Mar 2023)". Needs |, comma, dash or ( so names like "Office 2019" stay whole.
+const SINGLE_DATE_TAIL = new RegExp(`\\s*[|,(–—-]\\s*((?:(?:${MONTHS}|${MONTH_ABBR})\\.?\\s+)?(?:19|20)\\d{2})\\s*\\)?\\s*$`, 'i');
 function parseInlineHeader(line) {
   const t = line.trim();
   if (t.length > 140 || isBullet(t) || /[.!?]$/.test(t)) return null;
@@ -311,7 +313,7 @@ function parseCV(cvText, opts = {}) {
     const startsProject = line.length <= 90 && !/[.!?]["'’)\]]?$/.test(line) && /^[A-Z0-9]/.test(line);
     const prev = cur && cur.bullets[cur.bullets.length - 1];
     if (startsProject && (!cur || cur.bullets.length || !prev)) {
-      const tail = DATE_TAIL.exec(line);
+      const tail = DATE_TAIL.exec(line) || SINGLE_DATE_TAIL.exec(line);
       projects.push(tail && tail.index > 2
         ? { title: line.slice(0, tail.index).trim().replace(/[\s,|–—-]+$/, ''), dates: tail[1].trim(), bullets: [] }
         : { title: line, dates: '', bullets: [] });
