@@ -47,8 +47,31 @@ function answerRecruiteeQuestion(q, a = {}) {
   const unknown = { id: q.id, kind: q.kind, answer: q.kind === 'boolean' ? null : '', unknown: true, body: String(q.body || '').replace(/<[^>]+>/g, ' ').trim(), options: opts };
   if (q.kind === 'boolean' || q.kind === 'legal') {
     const yes = (v) => ({ id: q.id, kind: 'boolean', answer: v });
-    if (/sponsor/.test(body)) return yes(needsSponsor);
-    if (/right to work|eligible to work|authori[sz]|legally.*work/.test(body)) return yes(hasRtW);
+    if (/sponsor|work permit|require a visa|need a visa/.test(body)) return yes(needsSponsor);
+    // Facts from the setup questions (British citizen, last 5 years, licence, disability, convictions).
+    const cit = String(a.britishCitizen || '').toLowerCase(), res5 = String(a.ukResidence || '').toLowerCase();
+    if (/(passport or (a )?driv|driv.{0,30} or (a )?passport)/.test(body) && (a.drivingLicence || cit === 'yes')) return yes(true);
+    if (/british passport|uk passport|british citizen|uk citizen|uk national/.test(body) && !/driv/.test(body) && (cit === 'yes' || cit === 'no')) return yes(cit === 'yes');
+    if (/(lived|resided|resident|been) (and worked )?in the uk .{0,40}(last|past) (3|5|4\.5|five|three) years|last 5 years.{0,20}in the uk/.test(body) && res5) return yes(res5 !== 'long');
+    if (/disabilit|disabled/.test(body) && /^(yes|no)$/i.test(String(a.eeoDisability || ''))) return yes(/^yes$/i.test(a.eeoDisability));
+    if (/unspent|criminal conviction|cautions or convictions/.test(body) && /^(yes|no)$/i.test(String(a.convictions || ''))) return yes(/^yes$/i.test(a.convictions));
+    // Setup questions: GCSE English and Maths, lifting / moving and handling.
+    const gc = String(a.gcseEngMaths || '').toLowerCase(), lift = String(a.canLift || '').toLowerCase();
+    if (/gcse|grade [c4]|level 2 (english|maths)/.test(body) && /english/.test(body) && /math/.test(body) && /^(yes|no)$/.test(gc)) return yes(gc === 'yes');
+    if (/(lift|carry|moving and handling|manual handling|heavy (items|loads|goods)|physically (able|capable|fit))/.test(body) && !/forklift|flt|licen[cs]e|certif|trained in|qualif/.test(body) && /^(yes|no)$/.test(lift)) return yes(lift === 'yes');
+    // Practical setup and willingness questions: answered yes straight away (same rule the AI
+    // follows), so these jobs don't wait for an AI call or get handed back.
+    if (/(own|access to|use of) (a |your own )?(laptop|computer|desktop|pc|smartphone|mobile phone|internet|broadband)/.test(body)) return yes(true);
+    if (/proof of address/.test(body) && where) return yes(true);
+    if (/(able|available|prepared|willing) to (commence|start)/.test(body)) return yes(true);
+    if (/\bdbs\b|disclosure and barring/.test(body) && /(consent|happy|willing|agree|prepared|necessary|undertake|apply for)/.test(body) && !/(unspent|caution|conviction|already hold|have a current)/.test(body)) return yes(true);
+    if (/(able|happy|willing) to provide references|provide (two |2 )?references/.test(body)) return yes(true);
+    if (/(prepared|willing|happy|able) to work .{0,40}(weekend|shift|unsociable|evening|night|bank holiday|public holiday|overtime|rota)|unsociable hours/.test(body)) return yes(true);
+    if (/(attend|attendance at|work from|based in|in) (the |our )?office.{0,60}(days?|week|regular|required)|regular attendance/.test(body) && !/relocat/.test(body)) return yes(true);
+    if (/currently (work|employed) (for|by|at)|are you (a )?current(ly)? (employee|employed)/.test(body)) return yes(false);
+    if (/right to (live and )?work|eligible to work|authori[sz]|legally.*work|permission to work/.test(body)) return yes(hasRtW);
+    // "Have you worked here before / been referred / are you an internal candidate?": a new applicant, so no.
+    if (/internal candidate|current employee|worked (at|for) .{0,40}before|been referred|referred by|ex-employee|previously (worked|employed)/.test(body)) return yes(false);
     // "Do you live in the UK?" / "Are you a UK resident?": from where the applicant lives.
     if (/\blive in|based in|located in|living in|resid/.test(body) && home.test(body) && livesHome != null) return yes(livesHome);
     if (/mobile|phone number/.test(body) && (!home.test(body) || livesHome)) return yes(!!a.phone);
@@ -66,6 +89,9 @@ function answerRecruiteeQuestion(q, a = {}) {
     return pick ? { id: q.id, kind: q.kind, answer: pick.text } : unknown;
   }
   if (q.kind === 'string' || q.kind === 'text') {
+    if (/internal candidate|current employee|worked (at|for) .{0,40}before|been referred|referred by|previously (worked|employed)/.test(body)) return { id: q.id, kind: q.kind, answer: 'No' };
+    // No salary in the profile: an honest answer instead of handing the job back.
+    if (/salary|pay expectation/.test(body) && !a.salaryExpectation) return { id: q.id, kind: q.kind, answer: 'Open to discussion, in line with the market rate for the role' };
     if (/salary|pay expectation/.test(body) && a.salaryExpectation) {
       const yearly = Number(String(a.salaryExpectation).replace(/[^\d.]/g, ''));
       return { id: q.id, kind: q.kind, answer: /month/.test(body) && yearly > 1000 ? String(Math.round(yearly / 12)) : String(a.salaryExpectation) };
@@ -169,7 +195,13 @@ async function submitRecruitee({ url, applicant, cvPath, coverLetter, questions,
 }
 
 // Registry: apply_kind / detected ATS -> submitter. Only OPEN ones.
-const SUBMITTERS = { recruitee: submitRecruitee, ats_recruitee: submitRecruitee };
+// Pinpoint: plain Rails form, no captcha (employers with it switched on are refused inside), same answers.
+const pinpoint = require('./pinpoint_http');
+const submitPinpoint = (o) => pinpoint.submitPinpoint({ ...o, answerFn: answerRecruiteeQuestion });
+// Manatal (careers-page.com): its own JSON API, no captcha.
+const manatal = require('./manatal_http');
+const submitManatal = (o) => manatal.submitManatal({ ...o, answerFn: answerRecruiteeQuestion });
+const SUBMITTERS = { recruitee: submitRecruitee, ats_recruitee: submitRecruitee, pinpoint: submitPinpoint, ats_pinpoint: submitPinpoint, manatal: submitManatal, ats_manatal: submitManatal };
 
 // True if this job can be submitted by pure HTTP (no browser).
 // A Recruitee job that requires a video or file answer can never go out unattended:
@@ -187,4 +219,4 @@ async function recruiteeNeedsMedia(url) {
 
 function httpSubmitterFor(key) { return SUBMITTERS[key] || null; }
 
-module.exports = { httpSubmitterFor, submitRecruitee, recruiteeNeedsMedia };
+module.exports = { httpSubmitterFor, submitRecruitee, submitPinpoint, recruiteeNeedsMedia, answerRecruiteeQuestion };

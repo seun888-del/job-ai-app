@@ -53,7 +53,7 @@ const cfg = {
       requiresSponsorship: !!profile.requiresSponsorship,
       seekSponsorship: !!profile.seekSponsorship,
       drivingLicence: !!profile.drivingLicence,
-      britishCitizen: profile.britishCitizen || '',
+      britishCitizen: profile.britishCitizen || '', gcseEngMaths: profile.gcseEngMaths || '', canLift: profile.canLift || '',
       ukResidence: profile.ukResidence || '',
       salaryExpectation: profile.salaryExpectation || '',
       // The "Find jobs in" switch decides the country, like the app (Canada is its own region).

@@ -56,6 +56,7 @@ function reportOutcome(url, outcome) {
 
 // Ashby's board API lists every job with its text; one call per company per run.
 const ashbyBoards = new Map();
+const pinpointBoards = new Map();
 // Job description: the ATS's job API where it has one, otherwise the posting page's text.
 // Workable and Ashby pages draw their text with JavaScript, so a plain fetch reads only a
 // few words and those jobs were all skipped as having no description.
@@ -82,6 +83,18 @@ export async function fetchJD(job) {
       if (p && (p.descriptionPlain || p.descriptionHtml)) return String(p.descriptionPlain || stripHtml(p.descriptionHtml)).replace(/\s+/g, ' ').trim().slice(0, 8000);
     } catch (_) { ashbyBoards.delete(ab[1]); }
   }
+  // Pinpoint: the page starts with settings, not the advert. Its open postings.json has the advert.
+  const pp = url.match(/https:\/\/([a-z0-9-]+)\.pinpointhq\.com\/(?:[a-z-]+\/)?postings\/([0-9a-f-]{36})/i);
+  if (pp) {
+    try {
+      if (!pinpointBoards.has(pp[1])) pinpointBoards.set(pp[1], getJson(`https://${pp[1]}.pinpointhq.com/postings.json`));
+      const p = (((await pinpointBoards.get(pp[1])) || {}).data || []).find((x) => x.id === pp[2] || String(x.url || '').includes(pp[2]));
+      if (p) {
+        const t = stripHtml([p.description, p.key_responsibilities, p.skills_knowledge_expertise, p.benefits].filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
+        if (t) return t.slice(0, 8000);
+      }
+    } catch (_) { pinpointBoards.delete(pp[1]); }
+  }
   try {
     const r = await fetch(job.url, { signal: AbortSignal.timeout(20000) });
     if (r.ok) { const t = stripHtml(await r.text()).slice(0, 8000); if (t.split(/\s+/).length >= 60) return t; }
@@ -94,6 +107,18 @@ async function blocked(page) {
   const t = await page.evaluate(() => (document.body ? document.body.innerText : '').slice(0, 3000)).catch(() => '');
   return /verification required|verify you are (a )?human|are you a robot|unusual activity|captcha/i.test(t);
 }
+// The profile fields a direct (HTTP) submitter answers questions from.
+function applicantFor() {
+  const A = cfg.APPLICANT;
+  return {
+    firstName: A.firstName, lastName: A.lastName, email: A.email, phone: A.phone, country: A.country,
+    rightToWorkCountries: A.rightToWorkCountries, requiresSponsorship: A.requiresSponsorship,
+    salaryExpectation: A.salaryExpectation, yearsExperience: A.yearsExperience, availability: A.availability,
+    location: A.location, address: A.address, drivingLicence: A.drivingLicence, eeoGender: A.eeoGender, linkedin: A.linkedin,
+    britishCitizen: A.britishCitizen, ukResidence: A.ukResidence, gcseEngMaths: A.gcseEngMaths, canLift: A.canLift, eeoDisability: A.eeoDisability, convictions: (cfg.TRAC_DETAILS || {}).convictions || "",
+  };
+}
+
 async function formState(page) {
   return page.evaluate(() => ({
     filled: Array.from(document.querySelectorAll('input[type=text],input[type=email],input[type=tel],input:not([type]),textarea'))
@@ -104,7 +129,10 @@ async function formState(page) {
 export class AtsAgent extends SiteAgent {
   constructor(opts) { super({ ...opts, source: 'ats', label: 'Company sites' }); this.minWords = 60; this.lazyWindow = true; }
 
-  async search({ more = false } = {}) {
+  // Warm-up before the first Start (base.js prepareFirst): direct-send jobs only, stop at the first.
+  prepareSearch() { return this.search({ prepare: true }); }
+
+  async search({ more = false, prepare = false } = {}) {
     if (!(cfg.JOB_SEARCHES || []).length) { this.log('Add search terms on the Setup page to find jobs.'); return; }
     // Only the user's own region (the UK/USA/Canada switch), and only titles that fit their terms.
     const countries = [cfg.APPLICANT.country === 'United States' ? 'US' : cfg.APPLICANT.country === 'Canada' ? 'CA' : 'GB'];
@@ -118,12 +146,12 @@ export class AtsAgent extends SiteAgent {
     // Quick results first: jobs that send straight to the employer (no form page to load, no
     // human check) are checked before the rest, so the first application goes out in minutes.
     const direct = (j) => !!(httpSubmit.httpSubmitterFor(atsFiller.detectATS(j.url)) || httpSubmit.httpSubmitterFor(j.ats));
-    jobs = jobs.filter(direct).concat(jobs.filter((j) => !direct(j))).slice(0, 50);
-    if (!more) this.log(`${found} company-site job(s) in the feed, ${jobs.length} match your job titles.`);
+    jobs = prepare ? jobs.filter(direct).slice(0, 50) : jobs.filter(direct).concat(jobs.filter((j) => !direct(j))).slice(0, 50);
+    if (!more && !prepare) this.log(`${found} company-site job(s) in the feed, ${jobs.length} match your job titles.`);
     let fresh = 0;
     for (const job of jobs) if (!(await store.hasJob(job.jobId))) fresh++;
     // The feed gets new jobs every few hours, so a quick re-check often has nothing new.
-    if (jobs.length && !fresh && !more) this.log('All of them were checked before. New jobs are added every few hours; more job titles find more.');
+    if (jobs.length && !fresh && !more && !prepare) this.log('All of them were checked before. New jobs are added every few hours; more job titles find more.');
     const why = {}; let checked = 0, queued = 0;
     const skip = (r) => { why[r] = (why[r] || 0) + 1; };
     for (const job of jobs) {
@@ -136,6 +164,17 @@ export class AtsAgent extends SiteAgent {
       if (ats === 'smartrecruiters') { skip('site blocks automated forms'); continue; }
       // A required video or file upload can never go out unattended: skip before any CV tailoring.
       if (await httpSubmit.recruiteeNeedsMedia(job.url)) { skip('ask for a video or file'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Asks for a video or file upload' }); continue; }
+      // Direct-send jobs: answer the employer's required questions now, from the user's CV, before
+      // any AI is spent tailoring. One that can't be answered is skipped here instead of after
+      // 4 AI calls. The answers are cached, so sending later doesn't ask the AI again.
+      const httpFn = httpSubmit.httpSubmitterFor(ats) || httpSubmit.httpSubmitterFor(job.ats);
+      if (httpFn) {
+        const cvText = ((await store.get('cv')) || {}).text || '';
+        const pre = await httpFn({ url: job.url, dryRun: true, applicant: applicantFor(), ask: questionAi.recruiteeAsk(job, cvText) }).catch(() => null);
+        if (pre && pre.reason === 'closed') { skip('closed'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Job closed' }); continue; }
+        if (pre && pre.reason === 'needs_media') { skip('ask for a video or file'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Asks for a video or file upload' }); continue; }
+        if (pre && pre.reason === 'needs_you') { skip("ask a question your details can't answer"); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: "Asks a question your details can't answer" }); continue; }
+      }
       const description = await fetchJD(job);
       await this.queueIfWanted(job, { ...job, description });
       const saved = (await store.jobs()).find((j) => j.jobId === job.jobId);
@@ -145,7 +184,7 @@ export class AtsAgent extends SiteAgent {
       // Send as soon as there is something to send: the first good job goes out on its own (the
       // user sees a result in minutes), then the search carries on from here (base.js start
       // loop) 6 at a time.
-      if (queued >= (more ? 6 : 1)) { if (!more) this.log('Sending this one first, then checking the rest.'); this.cutShort = true; break; }
+      if (queued >= (more ? 6 : 1)) { if (prepare) { this.log(`Getting an application ready: ${job.title} @ ${job.company}. Press Start applying to send it.`); break; } if (!more) this.log('Sending this one first, then checking the rest.'); this.cutShort = true; break; }
       await sleep(800);
     }
     if (checked) {
@@ -225,18 +264,16 @@ export class AtsAgent extends SiteAgent {
     const ats = atsFiller.detectATS(job.url);
     const httpFn = httpSubmit.httpSubmitterFor(ats) || httpSubmit.httpSubmitterFor(job.ats);
     if (httpFn) {
-      const A = cfg.APPLICANT;
-      const r = await httpFn({ url: job.url, cvPath: job.cvPath, coverLetter: job.coverLetter || '', dryRun: false, applicant: {
-        firstName: A.firstName, lastName: A.lastName, email: A.email, phone: A.phone, country: A.country,
-        rightToWorkCountries: A.rightToWorkCountries, requiresSponsorship: A.requiresSponsorship,
-        salaryExpectation: A.salaryExpectation, yearsExperience: A.yearsExperience, availability: A.availability,
-        location: A.location, address: A.address, drivingLicence: A.drivingLicence, eeoGender: A.eeoGender, linkedin: A.linkedin,
-      }, ask: questionAi.recruiteeAsk(job, job.cvText) });
+      const r = await httpFn({ url: job.url, cvPath: job.cvPath, coverLetter: job.coverLetter || '', dryRun: false, applicant: applicantFor(), ask: questionAi.recruiteeAsk(job, job.cvText) });
       if (r.submitted) return true;
+      // Advert taken down since it was found.
+      if (r.reason === 'closed') return 'Job closed';
       // A required question the profile can't answer: never guess, hand it over.
       if (r.reason === 'needs_media') return 'Asks for a video or file upload';
       if (r.reason === 'needs_you') return this.park(job, 'It asked a question your details can\'t answer.', 'question');
-      return { error: `${ats} did not accept the application (${r.reason}${r.status ? ' ' + r.status : ''})` };
+      // An employer with Pinpoint's captcha switched on: its form goes through the normal filler below.
+      // A captcha switched on, or the CV storage not allowed yet (site permission): the normal filler below.
+      if (r.reason !== 'captcha' && r.reason !== 'cv_upload_failed') return { error: `${ats} did not accept the application (${r.reason}${r.status ? ' ' + r.status : ''})` };
     }
     // SmartRecruiters puzzles a browser after a few automated visits, so it always waits for the user.
     if (ats === 'smartrecruiters') return this.park(job, '', 'smartrecruiters');

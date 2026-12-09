@@ -94,13 +94,41 @@ export function stopOnWindowClose(agent) {
 
 export class SiteAgent {
   constructor({ source, label, onChange = () => {} }) { this.source = source; this.label = label; this.onChange = onChange; this.running = false; this.page = null; this.windowId = null; }
+  // `running` is also true while the agent warms up (prepareFirst): its loops carry on. `started`
+  // is only the user's Start, and is what the dashboard shows.
+  get running() { return !!this._running || !!this.preparing; }
+  set running(v) { this._running = v; }
+  get started() { return !!this._running; }
+
+  // Before the first Start: find and tailor the first job in the background, so Start sends it at
+  // once. Nothing is sent here. Stop (or a Start that takes over) ends it after the current step.
+  async prepareFirst() {
+    if (this._running || this.preparing || !this.prepareSearch) return;
+    this.preparing = true;
+    this._prep = (async () => {
+      try {
+        // Two applications ready, so the first two go out within seconds of Start. A job can still
+        // fail the CV match after it's found: up to 10 tries.
+        for (let i = 0; i < 10 && this.preparing; i++) {
+          if ((await store.byStatus('cv_ready', this.source)).length >= 2) break;
+          await this.prepareSearch();
+          if (!this.preparing || !(await store.byStatus('pending', this.source)).length) break;
+          await this.scorePending({ untilOneReady: true });
+        }
+      } catch (e) { this.log('Getting ready: ' + e.message); }
+      finally { this.preparing = false; this._prep = null; this.onChange(); }
+    })();
+    return this._prep;
+  }
   log(m) { store.log(`[${this.label}] ${m}`); }
   async signIn() { return true; }
   async search() {}
   async apply() { return false; }
 
   async start() {
-    if (this.running) return;
+    if (this._running) return;
+    // A warm-up already running: let it finish its CV, then send that one first.
+    if (this._prep) { this.log('Finishing your first tailored CV, then sending it.'); await this._prep.catch(() => {}); }
     this.running = true; this.onChange();
     this.log('Starting.');
     try {
@@ -117,6 +145,8 @@ export class SiteAgent {
         // Applications start going out within minutes of Start: a search that finds a few good
         // jobs stops early (cutShort, Company Sites), those are tailored and sent one by one,
         // then the search carries on from where it stopped.
+        // A CV tailored before Start (prepareFirst) goes out first, before any searching.
+        if (!this._sentWarm) { this._sentWarm = true; if ((await store.byStatus('cv_ready', this.source)).length) await this.applyReady(); }
         let more = false;
         do {
           this.cutShort = false;
@@ -148,7 +178,7 @@ export class SiteAgent {
     this.page = await Page.open('about:blank', { windowId: this.windowId });
     return this.page;
   }
-  stop() { if (this.running) { this.running = false; this.log('Stopping after the current step.'); this.onChange(); } }
+  stop() { this.preparing = false; if (this._running) { this.running = false; this.log('Stopping after the current step.'); this.onChange(); } }
   async wait(until) { while (this.running && Date.now() < until) await sleep(1000); }
 
   // Common skip rules before a job is queued (same as the app's filterAndQueue).

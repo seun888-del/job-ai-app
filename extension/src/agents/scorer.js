@@ -62,6 +62,39 @@ async function allCvs() {
   return cv && cv.text ? [cv] : [];
 }
 
+// "What we changed" on each application: the summary and up to 3 work bullets, before and after
+// tailoring. Only real rewrites of the person's own lines are shown.
+// A real rewording, not just a full stop or UK spelling ("prioritizing" to "prioritising"):
+// at least 3 words added or removed.
+function realEdit(a, b) {
+  const toks = (x) => String(x || '').toLowerCase().replace(/iz(e|es|ed|ing|ation|ations)\b/g, 'is$1').replace(/yz(e|es|ed|ing)\b/g, 'ys$1').split(/[^a-z0-9%£$]+/).filter(Boolean);
+  const count = (arr) => arr.reduce((m, w) => m.set(w, (m.get(w) || 0) + 1), new Map());
+  const A = count(toks(a)), B = count(toks(b));
+  let diff = 0;
+  for (const w of new Set([...A.keys(), ...B.keys()])) diff += Math.abs((A.get(w) || 0) - (B.get(w) || 0));
+  return diff >= 3;
+}
+function whatChanged(base, t) {
+  const norm = (x) => String(x || '').replace(/\s+/g, ' ').trim();
+  const before = norm(base.profile), after = norm(t.profile);
+  const bullets = [];
+  (t.experience || []).forEach((role, i) => {
+    // Tailoring picks and reorders bullets, so each one is paired with the original it came from
+    // (most words in common), never by position.
+    const words = (x) => new Set(norm(x).toLowerCase().split(/[^a-z0-9%£$]+/).filter((w) => w.length > 2));
+    const src = ((base.experience || []).find((r) => norm(r.title) === norm(role.title) && norm(r.company) === norm(role.company)) || (base.experience || [])[i] || {}).bullets || [];
+    (role.bullets || []).forEach((b) => {
+      const n = norm(b), nw = words(b); if (!n || bullets.length >= 3) return;
+      let best = '', sim = 0;
+      for (const o of src) { const ow = words(o); const inter = [...nw].filter((w) => ow.has(w)).length; const j = inter / (new Set([...nw, ...ow]).size || 1); if (j > sim) { sim = j; best = norm(o); } }
+      if (best && sim >= 0.25 && realEdit(best, n)) bullets.push({ role: norm(role.title), before: best.slice(0, 400), after: n.slice(0, 400) });
+    });
+  });
+  const summary = after && realEdit(before, after) ? { before: before.slice(0, 900), after: after.slice(0, 900) } : null;
+  if (!summary && !bullets.length) return null;
+  return { summary, bullets };
+}
+
 export async function scoreJob(job, log) {
   const cvs = await allCvs();
   if (!cvs.length) { log('Add your CV on the Setup page first.'); return; }
@@ -72,6 +105,10 @@ export async function scoreJob(job, log) {
   const jobTitle = String(job.title || '').split('\n')[0].trim();
   // Federal jobs: one match level wider than the user's setting (see federal_jd.js).
   const level = job.source === 'usajobs' ? widerLevel(cfg.MATCH_LEVEL) : cfg.MATCH_LEVEL;
+  // Faster: the role check and the keyword scoring (each an AI call) run at the same time.
+  const scoreText = (job.source === 'usajobs' && job.scoreText) || job.description;
+  const scoreOpts = { federal: job.source === 'usajobs' && !!job.scoreText, jobbank: job.source === 'jobbank' };
+  const scored = Promise.all(cvs.map((c) => { const raw = cleanText(c.text); return cvScorer.scoreCV(raw, scoreText, scoreOpts).then((r) => ({ r }), (err) => ({ err })); }));
   try {
     const rel = await isRelevantRole({ jobTitle, jdText: job.description, targetRoles: cfg.JOB_SEARCHES });
     if (!rel.relevant) { await store.updateJob(job.jobId, { status: 'skipped', reason: `Off-target role: ${rel.reason}` }); log(`Skipped: ${jobTitle} (not the kind of role you search for)`); return; }
@@ -82,11 +119,13 @@ export async function scoreJob(job, log) {
   // Same rule as the app's Scorer, for each CV: the must-haves check (cv_scorer.matchFit) decides
   // if it fits; a fitting CV gets the missing keywords added. The best fitting CV is used.
   let best = null;
-  for (const c of cvs) {
+  const results = await scored;
+  for (let ci = 0; ci < cvs.length; ci++) {
+    const c = cvs[ci];
     const raw = cleanText(c.text);
     let r;
     // Federal jobs: scored on the specialized experience paragraph, tailored to the full advert.
-    try { r = await cvScorer.scoreCV(raw, (job.source === 'usajobs' && job.scoreText) || job.description, { federal: job.source === 'usajobs' && !!job.scoreText, jobbank: job.source === 'jobbank' }); }
+    try { if (results[ci].err) throw results[ci].err; r = results[ci].r; }
     catch (e) {
       // Never guess a score: try the job again later, then skip it.
       const n = (job.retryCount || 0) + 1;
@@ -110,11 +149,14 @@ export async function scoreJob(job, log) {
     log(`Skipped: ${jobTitle} (not a close enough match, ${best.fit.reason})`); return;
   }
 
+  // Faster: the cover letter is written while the CV is tailored (it needs neither the other).
+  const coverP = job.source === 'usajobs' ? null : generateCoverLetter(jobTitle, job.company, job.description, raw, missing).catch(() => null);
+
   // Tailored CV in the app's fixed layout.
   const full = `${cfg.APPLICANT.firstName} ${cfg.APPLICANT.lastName}`.trim();
   const paths = buildPaths('/jobai/output/saved_cvs', '/jobai/output', cfg.RESUME_FILENAME, jobTitle, job.company, score, full);
   const pdfOpts = full ? { overrideName: full } : {};
-  let rendered = false, rescored = false, federal = null;
+  let rendered = false, rescored = false, federal = null, changes = null;
   try {
     const base = parseCV(raw, pdfOpts);
     const bullets = (base.experience || []).reduce((n, r) => n + (r.bullets ? r.bullets.length : 0), 0);
@@ -122,6 +164,7 @@ export async function scoreJob(job, log) {
     const missingSet = new Set(missing.map((k) => String(k).toLowerCase()));
     const matchedKeywords = best.all.filter((k) => k && k.term && !missingSet.has(String(k.term).toLowerCase()));
     const t = await tailorStructured(base, jobTitle, job.description, missing, raw, { matchedKeywords });
+    changes = whatChanged(base, t);
     const A = cfg.APPLICANT;
     const contact = [A.location, A.phone, A.email].map((s) => String(s || '').trim()).filter(Boolean).join('   |   ');
     if (contact) t.contact = contact;
@@ -159,11 +202,10 @@ export async function scoreJob(job, log) {
     log(`✓ Federal resume ready (${score}%): ${jobTitle}`);
     return;
   }
-  let coverLetter = null;
-  try { coverLetter = await generateCoverLetter(jobTitle, job.company, job.description, raw, missing); } catch (_) {}
+  const coverLetter = coverP ? await coverP : null;
   // "Review before applying" (Search preferences): hold it for the user, as the app does.
   const review = !!((await store.get('settings')) || {}).reviewBeforeApply;
-  await store.updateJob(job.jobId, { status: review ? 'awaiting_review' : 'cv_ready', cvPath: paths.saved, cvScore: score, cvName: cv.label || cv.name, cvText: cvText.slice(0, 8000), ...(coverLetter ? { coverLetter } : {}) });
+  await store.updateJob(job.jobId, { status: review ? 'awaiting_review' : 'cv_ready', cvPath: paths.saved, cvScore: score, cvName: cv.label || cv.name, cvText: cvText.slice(0, 8000), ...(coverLetter ? { coverLetter } : {}), ...(changes ? { changes } : {}) });
   log(review ? `✓ CV tailored (${score}%), waiting for your review: ${jobTitle}` : `✓ CV tailored (${score}%): ${jobTitle}`);
 }
 

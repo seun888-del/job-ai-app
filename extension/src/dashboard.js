@@ -87,7 +87,7 @@ async function setRegion(region) {
   // Agents only ever run in one region: switching stops everything still running in the old one.
   const before = ((await store.get('settings')) || {}).region;
   if (before && before !== region && typeof agents !== 'undefined') {
-    const on = Object.values(agents).filter((a) => a.running);
+    const on = Object.values(agents).filter((a) => a.started || a.preparing);
     on.forEach((a) => a.stop());
     if (on.length) store.log(`Switched to ${({ uk: 'the UK', us: 'the USA', ca: 'Canada' })[region] || region}: agents stopped. Press Start applying to look for jobs there.`);
   }
@@ -234,7 +234,7 @@ function applyExtraSites(settings) {
 // extra job sites the user turned on.
 // Federal jobs (USAJOBS): USA users who chose them at setup, the way NHS works in the UK.
 const inRegion = (k, region, nhs = true, fed = true) => !RETIRED.has(k) && !(k === 'trac' && (region !== 'uk' || !nhs)) && !(k === 'usajobs' && (region !== 'us' || !fed));
-const anyRunning = () => Object.values(agents).some((a) => a.running);
+const anyRunning = () => Object.values(agents).some((a) => a.started);
 
 // ── "Nothing sent yet" card ──────────────────────────────────────────────────
 // When the user's own filters are skipping lots of jobs and nothing has gone out, name the
@@ -615,12 +615,45 @@ async function updateBadge() {
 }
 // Company sites on Manatal (careers-page.com) need one extra site permission. Chrome only lets us ask
 // during a click, so the first Start asks once (never again if they say no); more jobs if they allow it.
+const FAST_SITE_ORIGINS = ['https://www.careers-page.com/*', 'https://api.manatal.com/*', 'https://pinpoint-production.s3.eu-west-2.amazonaws.com/*', 'https://manatal-backend-assets.s3.amazonaws.com/*'];
 function askExtraSites() {
   try {
-    if (localStorage.getItem('jobai_manatal_asked')) return;
-    localStorage.setItem('jobai_manatal_asked', '1');
-    chrome.permissions.request({ origins: ['https://www.careers-page.com/*'] }).catch(() => {});
+    // v2: also the CV storage that Pinpoint and Manatal applications upload to (sent without a page).
+    if (localStorage.getItem('jobai_fast_sites_asked')) return;
+    localStorage.setItem('jobai_fast_sites_asked', '1');
+    chrome.permissions.request({ origins: FAST_SITE_ORIGINS }).catch(() => {});
   } catch (_) {}
+}
+// Similar titles employers use for the same work: more jobs to apply to straight away. Only added
+// when the CV gave few titles; they show in the box and can be deleted.
+const RELATED_TITLES = [
+  [/care assistant|carer|care worker/i, ['Support Worker', 'Healthcare Assistant', 'Senior Carer']],
+  [/support worker/i, ['Care Assistant', 'Residential Support Worker', 'Healthcare Assistant']],
+  [/healthcare assistant|hca/i, ['Care Assistant', 'Support Worker', 'Nursing Assistant']],
+  [/warehouse/i, ['Picker Packer', 'Logistics Assistant', 'Stock Assistant']],
+  [/admin/i, ['Office Administrator', 'Receptionist', 'Data Entry Clerk']],
+  [/receptionist/i, ['Front Desk Administrator', 'Office Administrator', 'Customer Service Advisor']],
+  [/customer service|call centre|contact centre/i, ['Customer Service Advisor', 'Customer Support Advisor', 'Contact Centre Agent']],
+  [/sales/i, ['Sales Executive', 'Business Development Executive', 'Account Manager']],
+  [/account(s|ant)|bookkeep|finance assistant/i, ['Accounts Assistant', 'Finance Assistant', 'Purchase Ledger Clerk']],
+  [/hr|human resources|people advisor/i, ['HR Administrator', 'HR Assistant', 'People Advisor']],
+  [/marketing/i, ['Marketing Assistant', 'Marketing Executive', 'Digital Marketing Executive']],
+  [/it support|service desk|help ?desk|desktop support/i, ['IT Support Analyst', 'Service Desk Analyst', 'IT Technician']],
+  [/retail|sales assistant|shop/i, ['Retail Assistant', 'Sales Assistant', 'Store Assistant']],
+  [/driver/i, ['Delivery Driver', 'Van Driver', 'Multi Drop Driver']],
+  [/cleaner|cleaning/i, ['Cleaner', 'Domestic Assistant', 'Housekeeper']],
+  [/chef|cook|kitchen/i, ['Kitchen Assistant', 'Commis Chef', 'Cook']],
+  [/teaching assistant|learning support/i, ['Teaching Assistant', 'Learning Support Assistant', 'SEN Teaching Assistant']],
+];
+function withRelatedTitles(titles) {
+  if (titles.length > 3) return titles;
+  const have = new Set(titles.map((t) => t.toLowerCase()));
+  const out = [...titles];
+  for (const t of titles) {
+    const hit = RELATED_TITLES.find(([re]) => re.test(t));
+    for (const r of hit ? hit[1] : []) { if (out.length >= titles.length + 3) break; if (!have.has(r.toLowerCase())) { have.add(r.toLowerCase()); out.push(r); } }
+  }
+  return out;
 }
 
 async function startAgent(key) {
@@ -639,7 +672,7 @@ async function applyPendingUpdate() {
   const { updatePending } = await chrome.storage.local.get('updatePending');
   if (!updatePending) return;
   updating = true;
-  const wasRunning = Object.keys(agents).filter((k) => agents[k].running);
+  const wasRunning = Object.keys(agents).filter((k) => agents[k].started);
   if (wasRunning.length) store.log(`Job-AI ${updatePending} is ready. Finishing the current step, then updating.`);
   Object.values(agents).forEach((a) => a.stop());
   await Promise.all(Object.values(agents).map((a) => a.loop).filter(Boolean));
@@ -656,7 +689,7 @@ applyPendingUpdate();
 let awakeHeld = false, lastRunning = null;
 async function computerSync() {
   const s = await store.get('settings');
-  const running = Object.keys(agents).filter((k) => agents[k].running);
+  const running = Object.keys(agents).filter((k) => agents[k].started);
   const want = running.length > 0 && s.keepAwake !== false;
   if (want !== awakeHeld && chrome.power) { awakeHeld = want; if (want) chrome.power.requestKeepAwake('system'); else chrome.power.releaseKeepAwake(); }
   if (!updating && running.join() !== lastRunning) { lastRunning = running.join(); await chrome.storage.local.set({ runningAgents: running }); }
@@ -1195,6 +1228,15 @@ VIEWS.dashboard = async function renderDashboardView() {
     };
     // Which agents "Start applying" runs (tick box on each card, like the app). All ticked by default.
     const enabled = (k) => !settings.enabled || settings.enabled[k] !== false;
+    // Set up but never started: Company Sites gets the first application ready in the background
+    // (found and tailored, not sent), so the first Start sends it within seconds. Once per hour at most.
+    if (!firstStartAt && !running && canRun.ats && enabled('ats') && !agents.ats.preparing) {
+      const last = Number(localStorage.getItem('jobai_warm_at') || 0);
+      if (Date.now() - last > 3600e3 && !(await store.byStatus('cv_ready', 'ats')).length) {
+        localStorage.setItem('jobai_warm_at', String(Date.now()));
+        agents.ats.prepareFirst();
+      }
+    }
     const LABEL = { trac: 'NHS', reed: 'Reed', linkedin: 'LinkedIn', indeed: 'Indeed', dice: 'Dice', wellfound: 'Wellfound', ats: 'Company sites', usajobs: 'Federal', jobbank: 'Job Bank', workhub: 'Recruiter', manual: 'You (Tailor)' };
     const bySource = Object.keys(LABEL).map((s) => [s, applied.filter((j) => j.source === s).length]).filter(([, n]) => n);
     // Many jobs skipped as not a close match this week: offer the Wider match level once.
@@ -1227,7 +1269,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     const emailState = {};
     for (const k of Object.keys(EMAIL_AGENTS)) emailState[k] = await emailAgentState(k);
     const card = ([key, label, url, signLabel]) => {
-      const on = agents[key].running;
+      const on = agents[key].started;
       const es = emailState[key];
       const toggle = EMAIL_AGENTS[key] ? `<div class="agent-submit-toggle" style="display:block"><small>${EMAIL_AGENTS[key].blurb} Send only, it never reads your inbox.</small>
           ${es.perm && es.gmail ? `<div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="color:var(--success, #15803d);font-weight:600">✓ Sends from ${esc(es.email)}</span><button class="welcome-skip-link jb-disconnect" data-key="${key}">Disconnect</button><span class="status-msg" id="jb-st-${key}"></span></div>`
@@ -1289,10 +1331,11 @@ VIEWS.dashboard = async function renderDashboardView() {
           // any tailored applications already waiting. Real numbers only.
           const sent = applied.slice().sort((a, b) => String(b.appliedAt || '').localeCompare(String(a.appliedAt || ''))).slice(0, 5);
           const waiting = all.filter((j) => j.status === 'cv_ready').length;
+          const lined = all.filter((j) => j.status === 'pending').length;
           return `<div class="card first-five-card" id="trial-ended">
           <div class="ff-top"><strong>${applied.length ? `Job-AI sent ${applied.length} tailored application${applied.length === 1 ? '' : 's'} for you` : 'Your free trial has ended'}</strong><span>${applied.length ? 'Your free trial has ended, so your agents have stopped.' : 'Your agents have stopped.'}</span></div>
-          ${sent.length ? `<ol class="ff-list" style="margin-top:12px">${sent.map((j) => `<li><span class="ff-tick">✓</span><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small>${j.cvPath ? `<button class="welcome-skip-link view-cv-btn" data-id="${esc(j.jobId)}" style="margin:0 0 0 auto;padding:0">View CV</button>` : ''}</li>`).join('')}</ol>` : ''}
-          <p class="card-hint" style="margin:12px 0">${waiting ? `${waiting} more tailored application${waiting === 1 ? ' is' : 's are'} ready to send. ` : ''}Pick a plan and Job-AI keeps applying, up to 25 a day. Cancel any time.</p>
+          ${sent.length ? `<ol class="ff-list" style="margin-top:12px">${sent.map((j) => `<li><span class="ff-tick">✓</span><strong>${esc(j.company || 'Employer')}</strong><small>${esc(String(j.title || '').split('\n')[0])}</small><span style="margin:0 0 0 auto;display:flex;gap:12px">${j.changes ? `<button class="welcome-skip-link view-ch-btn" data-id="${esc(j.jobId)}" style="margin:0;padding:0">What we changed</button>` : ''}${j.cvPath ? `<button class="welcome-skip-link view-cv-btn" data-id="${esc(j.jobId)}" style="margin:0;padding:0">View CV</button>` : ''}</span></li>`).join('')}</ol>` : ''}
+          <p class="card-hint" style="margin:12px 0">${waiting ? `${waiting} more tailored application${waiting === 1 ? ' is' : 's are'} ready to send. ` : ''}${lined ? `${lined} more job${lined === 1 ? '' : 's'} that fit your job titles ${lined === 1 ? 'is' : 'are'} lined up. ` : ''}Pick a plan and Job-AI keeps applying, up to 25 a day. Cancel any time.</p>
           <div class="fj-actions"><button class="primary" id="keep-jobai">${uk ? 'Keep applying, first month £4.99' : 'Keep applying'}</button></div>
         </div>`; })()
         : `<div class="no-license-banner"><span>Set up Job-AI to run the Agents. It takes a few minutes.</span><button class="no-license-cta" id="nl-setup">Set up Job-AI →</button></div>`}
@@ -1429,7 +1472,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#start-all').addEventListener('click', async () => {
       askExtraSites(); // must be asked inside the click, before anything waits
       if (!(await recheckLicence())) { navigate('license'); return; }
-      for (const k of Object.keys(agents)) if (canRun[k] && enabled(k) && !agents[k].running) runAgent(k);
+      for (const k of Object.keys(agents)) if (canRun[k] && enabled(k) && !agents[k].started) runAgent(k);
       setTimeout(renderDashboard, 300);
     });
     $('#stop-all').addEventListener('click', () => { Object.values(agents).forEach((a) => a.stop()); renderDashboard(); });
@@ -1527,7 +1570,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     }));
     // Extra sites not checked in the last 30 minutes: check quietly, redraw if anything changed.
     (async () => {
-      const due = EXTRA_SITES.filter(([k]) => SITE_AUTH[k] && inRegion(k, region, wantsNhs, wantsFederal) && !agents[k].running && (!siteAuth[k] || Date.now() - siteAuth[k].at > 30 * 60 * 1000));
+      const due = EXTRA_SITES.filter(([k]) => SITE_AUTH[k] && inRegion(k, region, wantsNhs, wantsFederal) && !agents[k].started && (!siteAuth[k] || Date.now() - siteAuth[k].at > 30 * 60 * 1000));
       let changed = false;
       for (const [k] of due) { const ok = await probeSite(k); if (ok !== null && (!siteAuth[k] || siteAuth[k].ok !== ok)) changed = true; }
       if (changed && current === 'dashboard') VIEWS.dashboard();
@@ -1670,7 +1713,7 @@ async function fillCheckin(key) {
 
 // ── Recent activity: the tailored CV and cover letter behind each application (same as the app) ──
 const RECENT = ['applied', 'apply_failed', 'ready', 'ready_to_submit', 'cv_ready', 'applying'];
-const docButtons = (j) => `${j.cvPath ? `<button class="view-cv-btn" data-id="${esc(j.jobId)}" title="View CV" aria-label="View CV"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg></button>` : ''}${j.coverLetter ? `<button class="view-cl-btn" data-id="${esc(j.jobId)}" title="View cover letter" aria-label="View cover letter"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h6"/></svg></button>` : ''}`;
+const docButtons = (j) => `${j.cvPath ? `<button class="view-cv-btn" data-id="${esc(j.jobId)}" title="View CV" aria-label="View CV"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg></button>` : ''}${j.coverLetter ? `<button class="view-cl-btn" data-id="${esc(j.jobId)}" title="View cover letter" aria-label="View cover letter"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h6"/></svg></button>` : ''}${j.changes ? `<button class="view-ch-btn" data-id="${esc(j.jobId)}" title="See what we changed" aria-label="See what we changed"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>` : ''}`;
 function recentHtml(all, clearedAt) {
   const rows = all.filter((j) => RECENT.includes(j.status) && (!clearedAt || String(j.appliedAt || j.updatedAt) > clearedAt)).sort((a, b) => String(b.appliedAt || b.updatedAt).localeCompare(String(a.appliedAt || a.updatedAt))).slice(0, 15);
   return `<div class="card card-wide"><div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px"><h3 style="margin:0">Recent activity</h3><button id="recent-clear" class="secondary" style="font-size:12px;padding:5px 12px" ${rows.length ? '' : 'disabled'}>Clear</button></div>
@@ -1789,7 +1832,31 @@ async function openDoc(kind, jobId) {
   $('#cl-body').textContent = j.coverLetter || '';
   o.style.display = 'flex';
 }
+// "See what we changed": the person's own lines next to the tailored ones, so they see it read the advert.
+async function openChanges(id) {
+  const j = (await store.jobs()).find((x) => x.jobId === id); if (!j || !j.changes) return;
+  let o = $('#ch-modal');
+  if (!o) {
+    o = document.createElement('div'); o.id = 'ch-modal';
+    o.style.cssText = 'position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.5);padding:24px';
+    o.innerHTML = `<div style="background:var(--surface,#fff);color:var(--text,#1c1b17);max-width:720px;width:100%;max-height:82vh;border-radius:12px;display:flex;flex-direction:column;overflow:hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:16px 20px;border-bottom:1px solid var(--border,#e6e1d6)"><div><b>What we changed for this job</b><div id="ch-sub" class="muted" style="font-size:12px"></div></div><button id="ch-x" class="secondary" style="padding:4px 10px">Close</button></div>
+      <div id="ch-body" style="padding:16px 20px;overflow:auto;line-height:1.5;font-size:13.5px"></div>
+      <div class="muted" style="padding:10px 20px;border-top:1px solid var(--border,#e6e1d6);font-size:12px">Reworded to match the advert, using only what is on your CV.</div></div>`;
+    document.body.appendChild(o);
+    o.addEventListener('click', (e) => { if (e.target === o || e.target.id === 'ch-x') o.style.display = 'none'; });
+  }
+  const pair = (label, a, b) => `<div style="margin:0 0 14px"><div style="font-weight:600;margin-bottom:6px">${esc(label)}</div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px"><div style="padding:10px;border:1px solid var(--border,#e6e1d6);border-radius:8px"><div class="muted" style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px">Your CV</div>${esc(a)}</div>
+    <div style="padding:10px;border:1px solid var(--accent,#2563eb);border-radius:8px"><div style="font-size:11px;text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px;color:var(--accent,#2563eb)">Sent to this employer</div>${esc(b)}</div></div></div>`;
+  const c = j.changes;
+  $('#ch-sub').textContent = [j.title, j.company].filter(Boolean).join(' at ');
+  $('#ch-body').innerHTML = (c.summary ? pair('Summary', c.summary.before || '(no summary on your CV)', c.summary.after) : '')
+    + (c.bullets || []).map((x) => pair(x.role ? `Work experience: ${x.role}` : 'Work experience', x.before, x.after)).join('');
+  o.style.display = 'flex';
+}
 document.addEventListener('click', (e) => {
+  const ch = e.target.closest && e.target.closest('.view-ch-btn'); if (ch) { openChanges(ch.dataset.id); return; }
   const b = e.target.closest && e.target.closest('.view-cv-btn, .view-cl-btn'); if (!b) return;
   openDoc(b.classList.contains('view-cv-btn') ? 'cv' : 'cl', b.dataset.id);
 });
@@ -2185,6 +2252,8 @@ const saveBar = (id, label = 'Save') => `<div class="card"><div class="ext-inlin
 const CLEARANCE = [
   ['britishCitizen', 'British citizen?', [['', 'Not set'], ['yes', 'Yes'], ['no', 'No']]],
   ['ukResidence', 'Your last 5 years', [['', 'Not set'], ['all', 'Lived in the UK, no trip abroad over 30 days'], ['short', 'Lived in the UK, a trip of 30 days to 3 months'], ['long', '3+ months abroad, or in the UK under 5 years']]],
+  ['gcseEngMaths', 'GCSE English and Maths at C/4 or above?', [['', 'Not set'], ['yes', 'Yes'], ['no', 'No']]],
+  ['canLift', 'Can do lifting or moving and handling?', [['', 'Not set'], ['yes', 'Yes'], ['no', 'No']]],
 ];
 VIEWS.personal = async function renderPersonal() {
   const { profile: P } = await loadConfig();
@@ -2317,14 +2386,14 @@ VIEWS.search = async function renderSearch() {
     await store.patch('profile', { blockedCompanies: lines('#s-block').slice(0, 100), jobAge: $('#s-age').value });
     const extraSites = { ...(settings.extraSites || {}) };
     for (const c of $$('.s-extra')) extraSites[c.value] = c.checked;
-    for (const [k] of EXTRA_SITES) if (!extraSites[k] && agents[k] && agents[k].running) agents[k].stop();
+    for (const [k] of EXTRA_SITES) if (!extraSites[k] && agents[k] && agents[k].started) agents[k].stop();
     await store.patch('settings', { extraSites, dailyCap: Number($('#s-cap').value), reviewBeforeApply: $('#s-review').checked,
       schedule: { enabled: $('#s-sched').checked, start: Number($('#s-from').value), end: Number($('#s-to').value), days: $$('.s-day:checked').map((c) => c.value) } });
     const nhsBox = $('#s-nhs');
     if (nhsBox && nhsBox.checked !== nhsOn) {
       const st0 = await store.get('settings');
       await store.patch('settings', { wantsNhs: nhsBox.checked, nhsOff: !nhsBox.checked, ...(nhsBox.checked && !st0.tracSubmitChosen ? { autoSubmit: { ...(st0.autoSubmit || {}), trac: true } } : {}) });
-      if (!nhsBox.checked && agents.trac.running) agents.trac.stop();
+      if (!nhsBox.checked && agents.trac.started) agents.trac.stop();
     }
     await loadConfig();
     // NHS needs its details page filled in before the agent can run.
@@ -2842,7 +2911,9 @@ async function initOnboarding() {
       </div>
       <div id="ws-check" hidden>
         <strong style="display:block;margin-top:4px">Check these and you're done</strong>
-        <span style="display:block;font-size:13.5px;color:var(--text-muted,#4a453b);margin:4px 0 10px">Filled in from your CV. Change anything that's wrong.</span>
+        <span style="display:block;font-size:13.5px;color:var(--text-muted,#4a453b);margin:4px 0 10px">We filled in the rest from your CV.</span>
+        <div id="wc-need" style="display:grid;grid-template-columns:1fr 1fr;gap:0 10px"></div>
+        <details id="wc-more" style="margin:0 0 12px"><summary style="cursor:pointer;font-size:13.5px;font-weight:600;margin-bottom:10px">Your details from your CV (check or change)</summary>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 10px">
           <div class="field" style="margin-bottom:10px"><label for="wc-first">First name</label><input id="wc-first" autocomplete="given-name"></div>
           <div class="field" style="margin-bottom:10px"><label for="wc-last">Last name</label><input id="wc-last" autocomplete="family-name"></div>
@@ -2857,8 +2928,8 @@ async function initOnboarding() {
           <div class="field" style="margin-bottom:10px"><label for="wc-salary" id="wc-salary-l">Lowest salary (£ a year)</label><input id="wc-salary" inputmode="numeric" placeholder="e.g. 30000"></div>
           ${CLEARANCE.map(([k, l, o]) => `<div class="field wc-clear" style="margin-bottom:10px${k === 'ukResidence' ? ';grid-column:1 / -1' : ''}"><label for="wc-${k}">${l}</label><select id="wc-${k}">${o.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></div>`).join('')}
         </div>
-        <p class="wc-clear" style="font-size:12.5px;color:var(--text-muted,#4a453b);margin:-4px 0 10px">Security clearance questions some UK employers ask. Leave as Not set to skip those jobs.</p>
-        <p style="font-size:12.5px;color:var(--text-muted,#4a453b);margin:0 0 10px">Employers ask for these. Fill them in and nothing stops to ask you.</p>
+        <p class="wc-clear" style="font-size:12.5px;color:var(--text-muted,#4a453b);margin:-4px 0 10px">Questions UK employers often ask. Leave as Not set to skip those jobs.</p>
+        <p style="font-size:12.5px;color:var(--text-muted,#4a453b);margin:0 0 10px">Employers ask for these. Fill them in and nothing stops to ask you.</p></details>
         <div class="field" style="margin-bottom:8px"><label for="wc-titles">Job titles to apply for, separated by commas</label><textarea id="wc-titles" rows="3" style="width:100%;box-sizing:border-box;font:inherit;font-size:14px;padding:9px 12px;border:1px solid var(--border-strong,var(--border));border-radius:8px;background:var(--surface,#fff);color:var(--text);resize:vertical"></textarea></div>
         <div class="field" style="margin-bottom:10px"><label>Where you want to work</label><div class="tracd-sectors">${[['remote', 'Remote'], ['hybrid', 'Hybrid'], ['onsite', 'On-site']].map(([v, l]) => `<label class="sector-chip"><input type="checkbox" class="wc-wt" value="${v}"><span>${l}</span></label>`).join('')}</div></div>        <label style="font-size:13.5px;display:flex;gap:8px;align-items:center;margin:4px 0 14px;cursor:pointer"><input type="checkbox" id="wc-sponsor" style="width:16px;height:16px;margin:0"> <span id="wc-sponsor-l">I need visa sponsorship to work in the UK</span></label>
         <label style="font-size:13.5px;display:flex;gap:8px;align-items:center;margin:-8px 0 14px;cursor:pointer"><input type="checkbox" id="wc-licence" style="width:16px;height:16px;margin:0"> <span>I have a full driving licence</span></label>
@@ -2870,7 +2941,7 @@ async function initOnboarding() {
           <div class="field" style="margin-bottom:10px"><label for="wc-fed-cit">Are you a U.S. citizen?</label><select id="wc-fed-cit"><option value="">Choose</option><option value="yes">Yes</option><option value="no">No</option></select></div>
           <div class="field" style="margin-bottom:10px"><label for="wc-fed-hrs">Hours per week in your jobs</label><input id="wc-fed-hrs" type="number" min="1" max="80" value="40"></div>
         </div>
-        <button class="primary" id="w-done" style="width:100%">Find me jobs</button>
+        <button class="primary" id="w-done" style="width:100%">Save and start applying</button>
       </div>
       <div class="status-msg" id="w-st" style="margin-top:8px"></div></div>
       <p style="margin:14px 0 8px;font-size:14px;color:var(--text-muted,#4a453b)">Or look around first:</p>`}
@@ -2927,7 +2998,7 @@ async function initOnboarding() {
     const showCheck = async () => {
       const [{ profile: P }, st] = await Promise.all([loadConfig(), store.get('settings')]);
       $('#wc-first').value = P.firstName || ''; $('#wc-last').value = P.lastName || ''; $('#wc-phone').value = P.phone || '';
-      $('#wc-titles').value = (P.searchTerms || []).join(', ');
+      $('#wc-titles').value = (st.titlesChecked ? (P.searchTerms || []) : withRelatedTitles(P.searchTerms || [])).join(', ');
       $('#wc-region').value = regionOf(st);
       $('#wc-sponsor').checked = !!P.requiresSponsorship;
       const wt = (P.workTypePriority || []).length ? P.workTypePriority : ['remote', 'hybrid', 'onsite'];
@@ -2953,7 +3024,7 @@ async function initOnboarding() {
       $('#wc-postcode').addEventListener('input', () => { const c = caProvinceOf($('#wc-postcode').value); if (c && $('#wc-region').value === 'ca') $('#wc-prov').value = c; });
       $('#wc-notice').value = P.availability || 'immediately';
       $('#wc-salary').value = String(P.salaryExpectation || '').replace(/[^0-9]/g, '');
-      $('#wc-britishCitizen').value = P.britishCitizen || ''; $('#wc-ukResidence').value = P.ukResidence || '';
+      $('#wc-britishCitizen').value = P.britishCitizen || ''; $('#wc-ukResidence').value = P.ukResidence || ''; $('#wc-gcseEngMaths').value = P.gcseEngMaths || ''; $('#wc-canLift').value = P.canLift || '';
       attachAutofill().catch(() => {});
       const where = () => {
         const r = $('#wc-region').value, us = r === 'us', ca = r === 'ca';
@@ -2971,6 +3042,17 @@ async function initOnboarding() {
         $$('.wc-clear').forEach((e) => { e.style.display = r === 'uk' ? '' : 'none'; });
       };
       $('#wc-region').onchange = where; where();
+      // Only what's missing is shown open: fields the CV filled in sit under "Your details from your CV".
+      {
+        const r = $('#wc-region').value, need = $('#wc-need');
+        const req = ['wc-first', 'wc-last', 'wc-phone', 'wc-street', 'wc-town', 'wc-postcode', ...(r === 'us' ? ['wc-state'] : r === 'ca' ? ['wc-prov'] : [])];
+        for (const id of req) {
+          const el = $('#' + id), row = el && el.closest('.field'); if (!row) continue;
+          const v = String(el.value || '').trim();
+          if (!v || (id === 'wc-postcode' && !(r === 'us' ? ZIP_US : r === 'ca' ? PC_CA : PC_UK).test(v))) need.appendChild(row);
+        }
+        $('#wc-more').open = false;
+      }
       $('#wc-nhs').onchange = () => { $('#wc-nhssub-row').style.display = $('#wc-region').value === 'uk' && $('#wc-nhs').checked ? 'flex' : 'none'; };
       step('ws-check');
     };
@@ -2983,38 +3065,45 @@ async function initOnboarding() {
       if ((await getCvs()).length) showCheck(); else step('ws-cv');
       return true;
     };
+    const wcFail = (m) => { const d = $('#wc-more'); if (d) d.open = true; setSt('#w-st', m, true); };
     const finish = async () => {
       // Apply by email: Chrome only allows the site permission inside the click, so ask first.
       const mailKey = { uk: 'workhub', ca: 'jobbank' }[$('#wc-region').value] || '';
       const mailWanted = !!mailKey && $('#wc-mail').checked;
-      const mailAsk = mailWanted ? chrome.permissions.request({ origins: EMAIL_AGENTS[mailKey].origins }).catch(() => false) : null;
+      // One request inside the click: the email site (if wanted) and the sites that take applications
+      // without opening a page, so the first Start doesn't stop for a pop-up.
+      const fastAsked = !!localStorage.getItem('jobai_fast_sites_asked');
+      localStorage.setItem('jobai_fast_sites_asked', '1');
+      const origins = [...(mailWanted ? EMAIL_AGENTS[mailKey].origins : []), ...(fastAsked ? [] : FAST_SITE_ORIGINS)];
+      const ask = origins.length ? chrome.permissions.request({ origins }).catch(() => false) : null;
+      const mailAsk = mailWanted ? ask : null;
       const titles = $('#wc-titles').value.split(',').map((t) => t.trim()).filter(Boolean);
       const first = $('#wc-first').value.trim(), last = $('#wc-last').value.trim(), phone = $('#wc-phone').value.trim();
-      if (!first || !last) { setSt('#w-st', 'Please add your first and last name.', true); return; }
-      if (!phone) { setSt('#w-st', 'Please add your phone number. Employers ask for it.', true); return; }
-      if (!titles.length) { setSt('#w-st', 'Add at least one job title to apply for.', true); return; }
+      if (!first || !last) { wcFail('Please add your first and last name.'); return; }
+      if (!phone) { wcFail('Please add your phone number. Employers ask for it.'); return; }
+      if (!titles.length) { wcFail('Add at least one job title to apply for.'); return; }
       const workTypes = $$('.wc-wt:checked').map((c) => c.value);
-      if (!workTypes.length) { setSt('#w-st', 'Choose at least one: remote, hybrid or on-site.', true); return; }
+      if (!workTypes.length) { wcFail('Choose at least one: remote, hybrid or on-site.'); return; }
       const region = $('#wc-region').value;
       const street = $('#wc-street').value.trim(), town = $('#wc-town').value.trim();
       const postcode = $('#wc-postcode').value.trim().toUpperCase();
       const salary = $('#wc-salary').value.replace(/[^0-9]/g, '');
-      if (!street) { setSt('#w-st', 'Please add your home address. Many application forms ask for it.', true); return; }
-      if (!town) { setSt('#w-st', 'Please add your town or city.', true); return; }
+      if (!street) { wcFail('Please add your home address. Many application forms ask for it.'); return; }
+      if (!town) { wcFail('Please add your town or city.'); return; }
       const state = region === 'us' ? $('#wc-state').value : region === 'ca' ? $('#wc-prov').value : '';
-      if (region === 'us' && !state) { setSt('#w-st', 'Please choose your state. Most US application forms ask for it.', true); return; }
-      if (region === 'ca' && !state) { setSt('#w-st', 'Please choose your province. Many Canadian application forms ask for it.', true); return; }
-      if (!(region === 'us' ? ZIP_US : region === 'ca' ? PC_CA : PC_UK).test(postcode)) { setSt('#w-st', region === 'us' ? 'Please add a 5-digit ZIP code.' : region === 'ca' ? 'Please add your postal code, like M5V 2T6.' : 'Please add your postcode, like SW8 1BP.', true); return; }
-      if (salary && (+salary < 5000 || +salary > 1000000)) { setSt('#w-st', 'Please type the salary as a yearly figure, like 30000.', true); return; }
+      if (region === 'us' && !state) { wcFail('Please choose your state. Most US application forms ask for it.'); return; }
+      if (region === 'ca' && !state) { wcFail('Please choose your province. Many Canadian application forms ask for it.'); return; }
+      if (!(region === 'us' ? ZIP_US : region === 'ca' ? PC_CA : PC_UK).test(postcode)) { wcFail(region === 'us' ? 'Please add a 5-digit ZIP code.' : region === 'ca' ? 'Please add your postal code, like M5V 2T6.' : 'Please add your postcode, like SW8 1BP.'); return; }
+      if (salary && (+salary < 5000 || +salary > 1000000)) { wcFail('Please type the salary as a yearly figure, like 30000.'); return; }
       const fedOn = region === 'us' && $('#wc-fed').checked;
-      if (fedOn && !$('#wc-fed-cit').value) { setSt('#w-st', 'Please say if you are a U.S. citizen. Most federal jobs need it.', true); return; }
+      if (fedOn && !$('#wc-fed-cit').value) { wcFail('Please say if you are a U.S. citizen. Most federal jobs need it.'); return; }
       const country = REGION_COUNTRY[region] || 'United Kingdom';
       const { profile: P } = await loadConfig();
       const rtw = String(P.rightToWorkCountries || '').split(',').map((c) => c.trim()).filter(Boolean);
       const sponsor = $('#wc-sponsor').checked;
       await store.patch('profile', {
         firstName: first, lastName: last, phone, searchTerms: titles, requiresSponsorship: sponsor, workTypePriority: workTypes,        address: `${street}, ${postcode}`, availability: $('#wc-notice').value, drivingLicence: $('#wc-licence').checked,
-        ...(region === 'uk' ? { britishCitizen: $('#wc-britishCitizen').value, ukResidence: $('#wc-ukResidence').value } : {}),
+        ...(region === 'uk' ? { britishCitizen: $('#wc-britishCitizen').value, ukResidence: $('#wc-ukResidence').value, gcseEngMaths: $('#wc-gcseEngMaths').value, canLift: $('#wc-canLift').value } : {}),
         ...(salary ? { salaryExpectation: salary } : {}),
         // Keep the county or state the CV gave ("Leeds, West Yorkshire") when the town is unchanged.
         // US and Canada: "Town, ST" / "Town, ON" so forms asking for the state or province get it.
@@ -3048,8 +3137,11 @@ async function initOnboarding() {
         } catch (e) { btn.disabled = false; setSt('#w-st', `${e.message} You can connect Gmail later on the dashboard.`, true); }
         btn.disabled = false;
       }
+      await store.patch('settings', { titlesChecked: true });
       await loadConfig(); checkSteps();
       dismiss(); navigate('dashboard');
+      // Straight on to applying: the first application is usually already tailored (warm-up).
+      if (agents.ats && !agents.ats.started) startAgent('ats');
     };
     const google = async () => {
       const b = $('#w-google'); b.disabled = true;
@@ -3134,7 +3226,7 @@ async function remoteStatus() {
     : !(g.cv && g.cv.text) ? 'Add your CV in Job-AI first.' : applied >= cap ? `Today's limit of ${cap} applications is reached. Agents carry on tomorrow.` : '';
   return {
     awake: awakeHeld,
-    agents: Object.keys(agents).filter((k) => !RETIRED.has(k)).map((k) => ({ key: k, label: REMOTE_LABELS[k], state: agents[k].running ? 'running' : 'stopped', enabled: g.enabled(k), canRun: g.canRun[k] })),
+    agents: Object.keys(agents).filter((k) => !RETIRED.has(k)).map((k) => ({ key: k, label: REMOTE_LABELS[k], state: agents[k].started ? 'running' : 'stopped', enabled: g.enabled(k), canRun: g.canRun[k] })),
     applied_today: applied, daily_cap: cap,
     in_queue: all.filter((j) => ['pending', 'cv_ready', 'applying'].includes(j.status)).length,
     failed: all.filter((j) => j.status === 'apply_failed').length,
@@ -3232,7 +3324,7 @@ async function remoteRun(c) {
     const j = (await store.jobs()).find((x) => x.jobId === p.job_id);
     if (!j || j.source !== 'trac' || j.status !== 'ready_to_submit' || /asks about AI use/.test(j.reason || '')) return { ok: false, message: 'That application is no longer ready to submit.' };
     await store.updateJob(j.jobId, { submitApproved: true });
-    if (!agents.trac.running) {
+    if (!agents.trac.started) {
       if (!(await recheckLicence())) return { ok: false, message: 'Your Job-AI access has ended. Subscribe to keep applying.' };
       runAgent('trac'); setTimeout(renderDashboard, 300);
     }
@@ -3244,8 +3336,8 @@ async function remoteRun(c) {
   if (!(await recheckLicence())) return { ok: false, message: 'Your Job-AI access has ended. Subscribe to keep applying.' };
   if ((await store.capUsed()) >= cfg.MAX_APPLICATIONS_PER_DAY) return { ok: false, message: cfg.MOVE.on && (await store.monthLeft()) <= 0 ? "This month's limit for Only move for more money is reached." : `Today's limit of ${cfg.MAX_APPLICATIONS_PER_DAY} applications is already reached.` };
   const g = await remoteGate();
-  const todo = keys.filter((k) => !agents[k].running && g.canRun[k] && (c.cmd === 'start' || g.enabled(k)));
-  if (!todo.length) return keys.some((k) => agents[k].running) ? { ok: true } : { ok: false, message: 'Finish setting up that agent in Chrome first.' };
+  const todo = keys.filter((k) => !agents[k].started && g.canRun[k] && (c.cmd === 'start' || g.enabled(k)));
+  if (!todo.length) return keys.some((k) => agents[k].started) ? { ok: true } : { ok: false, message: 'Finish setting up that agent in Chrome first.' };
   todo.forEach(runAgent);
   setTimeout(renderDashboard, 300);
   return { ok: true };
@@ -3328,7 +3420,7 @@ async function remotePost(path, body, signal) {
     return {
       client: 'chrome_extension',
       license: { status: license.status || 'unknown', plan: license.status === 'active' ? 'paid' : 'trial', expires_at: license.expiresAt || null },
-      agents: Object.fromEntries(Object.entries(agents).map(([k, a]) => [k, a.running ? 'running' : 'stopped'])),
+      agents: Object.fromEntries(Object.entries(agents).map(([k, a]) => [k, a.started ? 'running' : 'stopped'])),
       connected_accounts: {},
       applied_today: await store.appliedToday(),
       queue,
