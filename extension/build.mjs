@@ -107,6 +107,7 @@ const common = {
   sourcemap: test ? 'linked' : false,
   minify: !test || process.argv.includes('--min'),
   logLevel: 'warning',
+  loader: { '.ttf': 'binary' },
   plugins: [shims],
   // A few settings the desktop code reads from process.env.
   define: { 'process.env.JOBBOT_LICENSE_KEY': 'globalThis.__jobaiLicense', 'process.env.JOBBOT_ALLOW_LOCAL_LLM': 'undefined', 'process.env.JOBBOT_AIFILL_MS': 'undefined', 'process.env.JOBBOT_AIFILL_DEBUG': 'undefined', 'process.env.JOBBOT_TRAC_RESUME': 'undefined', 'process.env.JOBBOT_NO_SUBMIT': test ? 'globalThis.__jobaiNoSubmit' : 'undefined', 'process.env.JOBBOT_LOGIN_PROMPT': 'undefined', 'process.env.JOBBOT_SHOW_BROWSER': 'undefined', 'process.env.JOBBOT_USERDATA': 'undefined', 'process.env.JOBAI_TEST': test ? '"1"' : '"0"' },

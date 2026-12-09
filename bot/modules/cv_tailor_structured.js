@@ -512,7 +512,8 @@ function rankBullets(bullets, jdSet, roleIndex, capOverride) {
     const drop = [...keep].reverse().find((k) => !hasResult(k.b));
     if (drop) keep.splice(keep.indexOf(drop), 1, r);
   }
-  return keep.sort((a, z) => z.s - a.s || a.i - z.i).map((r) => r.b);
+  // Equally relevant bullets: the one with a number or result goes first.
+  return keep.sort((a, z) => z.s - a.s || (hasResult(z.b) ? 1 : 0) - (hasResult(a.b) ? 1 : 0) || a.i - z.i).map((r) => r.b);
 }
 
 function pickBullets(bullets, jdText, roleIndex) {
@@ -583,6 +584,7 @@ ${kw.line || ''}
 For each bullet, in order, return exactly one line:
 - If the bullet already reads well for this job, return it UNCHANGED.
 - Otherwise make the smallest edit that helps: swap a word for the advert's word when it means exactly the same thing the bullet already says (e.g. "tickets" -> "incidents"), or move the part that matters most to this job to the front.
+- If a bullet states a number or result but buries it at the end, lead with the result when that reads naturally ("Handled 40 calls a day as first point of contact..." not "First point of contact, handling 40 calls a day"). Use only the number already in the bullet.
 - Keep every bullet to at most two lines, about 30 words. If it is longer, tighten it: cut filler words and repetition, but keep every tool, number and result it has. Never make it vaguer.
 - Never add a tool, system, skill, sector, number or claim the bullet itself doesn't state, even if the candidate has it elsewhere.
 - Don't copy the advert's descriptive words into a bullet ("white-glove", "executive", "fast-paced"). Only the listed terms may be swapped in.

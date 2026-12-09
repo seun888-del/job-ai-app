@@ -362,12 +362,81 @@ const stripMarkdown = (v) => typeof v === 'string'
   : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, stripMarkdown(x)]))
   : v;
 
+const INK  = '#1A1A1A';
+const SOFT = '#333333';
+const BAND = '#DDDDDD';
+
+// Tailored CV fonts (OFL, in ./fonts). Falls back to Helvetica if a file is missing.
+// The extension hands the font bytes in as globalThis.__jobaiCvFonts (it has no disk).
+const FONT_DIR = typeof __dirname === 'string' && __dirname ? path.join(__dirname, 'fonts') : '';
+function cvFontData(file) {
+  const given = globalThis.__jobaiCvFonts && globalThis.__jobaiCvFonts[file];
+  if (given) return given;
+  if (!FONT_DIR) return null;
+  const p = path.join(FONT_DIR, file);
+  return fs.existsSync(p) ? fs.readFileSync(p) : null;
+}
+const CV_FONTS = {
+  name: ['Montserrat-Light.ttf', FONT],
+  head: ['Montserrat-Bold.ttf', FONT_BOLD],
+  body: ['Lora-Regular.ttf', FONT],
+  sans: ['DMSans-Regular.ttf', FONT],
+  sansBold: ['DMSans-Bold.ttf', FONT_BOLD],
+  sansItal: ['DMSans-Italic.ttf', FONT_ITAL],
+};
+function registerCvFonts(doc) {
+  const f = {};
+  for (const [key, [file, fallback]] of Object.entries(CV_FONTS)) {
+    try { const data = cvFontData(file); if (data) { doc.registerFont('cv-' + key, data); f[key] = 'cv-' + key; continue; } } catch (_) {}
+    f[key] = fallback;
+  }
+  return f;
+}
+
+// "Lead phrase: the rest" bullets show the lead phrase in bold, like the template.
+function leadSplit(text) {
+  const m = String(text || '').match(/^([^:]{3,70}?):\s+(.+)$/);
+  if (!m || /\d$/.test(m[1]) || /https?$/i.test(m[1])) return null;
+  return [m[1] + ': ', m[2]];
+}
+
+// Under the name: the target role, plus up to two of the CV's own skill areas.
+const GENERIC_LABEL = /\b(skills?|tools?|software|systems?|other|additional|general|technical|languages?|personal|soft|key|core|it|keywords?|competenc\w*)\b/i;
+function taglineParts(cv) {
+  const role = String(cv.subtitle || '').trim();
+  const parts = role ? [role] : [];
+  for (const s of (cv.skills || [])) {
+    const label = String((s && s.label) || '').trim();
+    if (parts.length >= 3) break;
+    if (!label || label.length > 32 || GENERIC_LABEL.test(label)) continue;
+    if (parts.some((p) => p.toLowerCase() === label.toLowerCase())) continue;
+    parts.push(label);
+  }
+  return parts;
+}
+
+// Education without dates of study ("2018 - 2021", "Sept 2019", "(2020)").
+const MON = '(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\.?\\s+';
+const STUDY_RANGE = new RegExp(`\\(?\\b(?:${MON})?(?:19|20)\\d{2}\\s*(?:[-\\u2013\\u2014]|to)\\s*(?:(?:${MON})?(?:19|20)\\d{2}|present|current|now|ongoing)\\b\\)?`, 'gi');
+const STUDY_YEAR = new RegExp(`\\(?\\b(?:(?:expected|graduated|graduating|completed|awarded)\\s+)?(?:${MON})?(?:19|20)\\d{2}\\b\\)?`, 'gi');
+function noStudyDates(s) {
+  return String(s || '')
+    .replace(STUDY_RANGE, '')
+    .replace(STUDY_YEAR, '')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\s*([|,])\s*(?=[|,]|$)/g, '')
+    .replace(/^\s*[|,\-–]\s*/, '')
+    .replace(/\s*[|,\-–]\s*$/, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 function writeStructuredPDF(cv, outputPath, options = {}) {
   cv = stripMarkdown(cv);
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
       size:    options.size || 'A4',
-      margins: { top: 42, bottom: 40, left: 55, right: 55 },
+      margins: { top: 40, bottom: 40, left: 46, right: 46 },
     });
     // Page count for callers with a page limit (federal resumes: 2 pages).
     let pages = 1;
@@ -382,123 +451,158 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
     const L = doc.page.margins.left;
     const W = doc.page.width - doc.page.margins.left - doc.page.margins.right;
 
+    // Layout (Dec 2026): light wide-spaced name over a grey marker band, tagline, contact,
+    // then four sections in the order a recruiter reads them: the target role with the
+    // profile, Skills + Systems, Relevant Experience, Education.
+    const F = registerCvFonts(doc);
+    const SIZE = 9.2;
+    const GAP = 1.9;
+
     const sectionHeading = (label) => {
-      doc.moveDown(0.5);
-      doc.font(FONT_BOLD).fontSize(10.5).fillColor(BLUE).text(label);
-      doc.moveDown(0.08);
-      drawRule(doc, L, L + W);
+      ensureSpace(48);
+      doc.moveDown(0.85);
+      doc.font(F.head).fontSize(12).fillColor(INK).text(String(label).toUpperCase(), L, doc.y, { width: W, characterSpacing: 1.55 });
       doc.moveDown(0.3);
     };
 
     // Start a new page if the next block of height `h` won't fit
-    const ensureSpace = (h) => {
+    function ensureSpace(h) {
       const spaceLeft = doc.page.height - doc.page.margins.bottom - doc.y;
       if (h > spaceLeft) doc.addPage();
+    }
+
+    // A bullet made of styled pieces ({t, f}), wrapped as one paragraph.
+    const richBullet = (segs) => {
+      segs = segs.filter((s) => s.t);
+      if (!segs.length) return;
+      const indent = 15;
+      const textW = W - indent;
+      doc.font(F.sans).fontSize(SIZE);
+      ensureSpace(doc.heightOfString(segs.map((s) => s.t).join(''), { width: textW, lineGap: GAP }) + 2);
+      const y = doc.y;
+      doc.font(F.sans).fontSize(SIZE).fillColor(INK).text('•', L + 4, y, { width: 10, lineBreak: false });
+      segs.forEach((s, i) => {
+        const o = { continued: i < segs.length - 1, lineGap: GAP };
+        doc.font(s.f || F.sans).fontSize(SIZE).fillColor(s.f === F.sansBold ? INK : SOFT);
+        if (i === 0) doc.text(s.t, L + indent, y, { ...o, width: textW });
+        else doc.text(s.t, o);
+      });
+      doc.x = L;
+      doc.moveDown(0.12);
+    };
+    const bullet = (text) => {
+      const lead = leadSplit(text);
+      richBullet(lead ? [{ t: lead[0], f: F.sansBold }, { t: lead[1] }] : [{ t: String(text) }]);
     };
 
     // ── Header ───────────────────────────────────────────────────────────────
     const name = (options.overrideName || cv.name || '').trim();
     setCvInfo(doc, name);
-    doc.font(FONT_BOLD).fontSize(22).fillColor(BLACK).text(name, { align: 'center' });
-    doc.moveDown(0.1);
-    if (cv.subtitle) {
-      doc.font(FONT_BOLD).fontSize(11).fillColor(BLUE).text(cv.subtitle.trim(), { align: 'center' });
-      doc.moveDown(0.1);
+    if (name) {
+      const shown = name.toUpperCase();
+      doc.font(F.name).fontSize(25);
+      const nameY = doc.y;
+      const nameH = doc.currentLineHeight();
+      const tw = Math.min(W, doc.widthOfString(shown, { characterSpacing: 3.2 }));
+      const bandW = Math.min(W, tw + 90);
+      // The marker band sits behind the lower half of the letters.
+      doc.save().rect(L + (W - bandW) / 2, nameY + nameH * 0.4, bandW, nameH * 0.34).fill(BAND).restore();
+      doc.font(F.name).fontSize(25).fillColor(INK).text(shown, L, nameY, { width: W, align: 'center', characterSpacing: 3.2 });
+      doc.moveDown(0.25);
+    }
+    const tags = taglineParts(cv);
+    if (tags.length) {
+      doc.font(F.sans).fontSize(8.8).fillColor(SOFT).text('•  ' + tags.join(' | ') + '  •', L, doc.y, { width: W, align: 'center', characterSpacing: 0.6 });
+      doc.moveDown(0.3);
     }
     if (cv.contact) {
-      doc.font(FONT).fontSize(9.5).fillColor(GRAY).text(cv.contact.trim(), { align: 'center' });
-    }
-    doc.moveDown(0.35);
-    drawRule(doc, L, L + W);
-    doc.moveDown(0.45);
-
-    // ── Professional Profile ───────────────────────────────────────────────
-    if (cv.profile && cv.profile.trim()) {
-      sectionHeading('PROFESSIONAL PROFILE');
-      doc.font(FONT).fontSize(9.5).fillColor(GRAY).text(cv.profile.trim(), { lineGap: 1.5, align: 'left' });
-    }
-
-    // ── Core Strengths (the candidate's own highlights list) ────────────────
-    const bulletLine = (text) => {
-      const textW = W - 18;
-      ensureSpace(doc.heightOfString(text, { width: textW, lineGap: 2 }));
-      doc.font(FONT).fontSize(9.5).fillColor(GRAY).text('•', L + 8, doc.y, { width: 10, lineGap: 2 });
-      const lineH = doc.currentLineHeight(true);
-      doc.font(FONT).fontSize(9.5).fillColor(GRAY).text(text, L + 18, doc.y - lineH, { width: textW, lineGap: 2 });
-      doc.x = L;
-      doc.moveDown(0.06);
-    };
-    if (Array.isArray(cv.strengths) && cv.strengths.length) {
-      sectionHeading('CORE STRENGTHS');
-      for (const s of cv.strengths) if (String(s).trim()) bulletLine(String(s).trim());
-    }
-
-    // ── Work Experience ────────────────────────────────────────────────────
-    if (Array.isArray(cv.experience) && cv.experience.length) {
-      sectionHeading('WORK EXPERIENCE');
-      cv.experience.forEach((job, idx) => {
-        if (!job || !job.title) return;
-        // Keep the role header with at least its first bullet on the same page
-        const firstBulletH = job.bullets && job.bullets[0]
-          ? doc.heightOfString(job.bullets[0], { width: W - 18, lineGap: 2 }) : 0;
-        ensureSpace(28 + firstBulletH);
-
-        if (idx > 0) doc.moveDown(0.35);
-        doc.font(FONT_BOLD).fontSize(10).fillColor(BLACK)
-           .text(job.title.trim() + (job.company ? '  |  ' : ''), { continued: !!job.company });
-        if (job.company) {
-          doc.font(FONT_BOLD).fontSize(10).fillColor(BLUE)
-             .text(job.company.trim() + (job.dates ? '    ' : ''), { continued: !!job.dates });
-        }
-        if (job.dates) {
-          doc.font(FONT_ITAL).fontSize(10).fillColor(GRAY).text(job.dates.trim());
-        }
-        doc.moveDown(0.25);
-
-        for (const b of (job.bullets || [])) {
-          const text = String(b).trim();
-          if (text) bulletLine(text);
-        }
-      });
-    }
-
-    // ── Key Skills ──────────────────────────────────────────────────────────
-    if (Array.isArray(cv.skills) && cv.skills.length) {
-      sectionHeading('KEY SKILLS');
-      for (const s of cv.skills) {
-        if (!s || !s.items) continue;
-        const itemH = doc.heightOfString(s.items, { width: W, lineGap: 1.5 });
-        ensureSpace(itemH);
-        if (s.label) {
-          doc.font(FONT_BOLD).fontSize(9.5).fillColor(BLACK).text(s.label.trim() + ': ', { continued: true });
-          doc.font(FONT).fontSize(9.5).fillColor(GRAY).text(s.items.trim(), { lineGap: 1.5 });
-        } else {
-          doc.font(FONT).fontSize(9.5).fillColor(GRAY).text(s.items.trim(), { lineGap: 1.5 });
-        }
-        doc.x = L;
-        doc.moveDown(0.12);
+      // Each piece placed by hand so the LinkedIn link can be underlined on a centred line.
+      const parts = cv.contact.trim().split(/\s*\|\s*/).filter(Boolean);
+      const sep = '  |  ';
+      const cs = 0.5;
+      doc.font(F.sans).fontSize(8.8).fillColor(SOFT);
+      const wOf = (t) => doc.widthOfString(t, { characterSpacing: cs });
+      const total = parts.reduce((n, p, i) => n + wOf(p) + (i ? wOf(sep) : 0), 0);
+      const y = doc.y;
+      if (total <= W) {
+        let x = L + (W - total) / 2;
+        parts.forEach((p, i) => {
+          if (i) { doc.text(sep, x, y, { lineBreak: false, characterSpacing: cs }); x += wOf(sep); }
+          const link = /linkedin\.com|https?:\/\/|www\./i.test(p);
+          doc.text(p, x, y, { lineBreak: false, characterSpacing: cs });
+          // Drawn by hand: the extension's PDF library breaks on underline with embedded fonts.
+          if (link) { const uy = y + doc.currentLineHeight() * 0.9; doc.save().moveTo(x, uy).lineTo(x + wOf(p) - cs, uy).lineWidth(0.5).stroke(SOFT).restore(); }
+          x += wOf(p);
+        });
+        doc.x = L; doc.y = y + doc.currentLineHeight(true);
+      } else {
+        doc.text(parts.join(sep), L, y, { width: W, align: 'center', characterSpacing: cs });
       }
     }
 
-    // ── Education & Certifications ──────────────────────────────────────────
-    if (Array.isArray(cv.education) && cv.education.length) {
-      sectionHeading('EDUCATION AND CERTIFICATIONS');
-      cv.education.forEach((e, idx) => {
-        if (!e || !e.title) return;
-        ensureSpace(e.detail ? 27 : 14); // just this entry (title + one detail line)
-        if (idx > 0) doc.moveDown(0.25);
-        doc.font(FONT_BOLD).fontSize(9.5).fillColor(BLACK).text(e.title.trim());
+    // ── 1. The target role, with the profile ─────────────────────────────────
+    const strengths = (Array.isArray(cv.strengths) ? cv.strengths : []).map((s) => String(s).trim()).filter(Boolean);
+    if ((cv.profile && cv.profile.trim()) || strengths.length) {
+      sectionHeading(String(cv.subtitle || '').trim() || 'Profile');
+      if (cv.profile && cv.profile.trim()) {
+        doc.font(F.body).fontSize(9.6).fillColor(SOFT).text(cv.profile.trim(), L, doc.y, { width: W, lineGap: 2.6 });
+        if (strengths.length) doc.moveDown(0.4);
+      }
+      for (const s of strengths) bullet(s);
+    }
+
+    // ── 2. Skills + Systems ──────────────────────────────────────────────────
+    const skills = (Array.isArray(cv.skills) ? cv.skills : []).filter((s) => s && String(s.items || '').trim());
+    if (skills.length) {
+      sectionHeading('Skills + Systems');
+      for (const s of skills) {
+        const label = String(s.label || '').trim();
+        const items = String(s.items).trim().replace(/[.;]+$/, '');
+        richBullet(label
+          ? [{ t: label + ' ' }, { t: '(' + items + ')', f: F.sansItal }]
+          : [{ t: items }]);
+      }
+    }
+
+    // ── 3. Relevant Experience ───────────────────────────────────────────────
+    const roles = (Array.isArray(cv.experience) ? cv.experience : []).filter((j) => j && j.title);
+    if (roles.length) {
+      sectionHeading('Relevant Experience');
+      roles.forEach((job, idx) => {
+        doc.font(F.sans).fontSize(SIZE);
+        const firstBulletH = job.bullets && job.bullets[0]
+          ? doc.heightOfString(String(job.bullets[0]), { width: W - 15, lineGap: GAP }) : 0;
+        if (idx > 0) {
+          // A dark rule between roles, like the template.
+          ensureSpace(46 + firstBulletH);
+          doc.moveDown(0.5);
+          const ry = doc.y;
+          doc.save().moveTo(L - 4, ry).lineTo(L + W, ry).lineWidth(0.9).stroke(INK).restore();
+          doc.moveDown(0.75);
+        } else {
+          ensureSpace(30 + firstBulletH);
+        }
+        const line = [job.title.trim(), String(job.company || '').trim(), String(job.dates || '').trim()].filter(Boolean).join(' | ');
+        doc.font(F.sansBold).fontSize(10).fillColor(INK).text(line, L, doc.y, { width: W });
+        doc.moveDown(0.25);
+        for (const b of (job.bullets || [])) if (String(b).trim()) bullet(String(b).trim());
+      });
+    }
+
+    // ── 4. Education ─────────────────────────────────────────────────────────
+    // No dates of study: they only tell a recruiter someone's age.
+    const edu = (Array.isArray(cv.education) ? cv.education : []).map((e) => e && ({
+      title: options.keepStudyDates ? String(e.title || '').trim() : noStudyDates(e.title),
+      detail: options.keepStudyDates ? String(e.detail || '').trim() : noStudyDates(e.detail),
+    })).filter((e) => e && e.title);
+    if (edu.length) {
+      sectionHeading('Education + Certifications');
+      edu.forEach((e, idx) => {
+        ensureSpace(e.detail ? 27 : 14);
+        if (idx > 0) doc.moveDown(0.3);
+        doc.font(F.sansBold).fontSize(SIZE + 0.3).fillColor(INK).text(e.title, L, doc.y, { width: W });
         if (e.detail) {
-          const pipe = e.detail.indexOf('|');
-          if (pipe > 0) {
-            const inst = e.detail.slice(0, pipe).trim();
-            const rest = e.detail.slice(pipe + 1).trim();
-            doc.font(FONT).fontSize(9.5).fillColor(BLUE).text(inst + (rest ? '  ' : ''), { continued: !!rest });
-            if (rest) doc.font(FONT_ITAL).fontSize(9.5).fillColor(GRAY).text(rest);
-          } else {
-            doc.font(FONT_ITAL).fontSize(9.5).fillColor(GRAY).text(e.detail.trim());
-          }
-          doc.x = L;
+          doc.font(F.sansItal).fontSize(SIZE).fillColor(SOFT).text(e.detail.replace(/\s*\|\s*/g, ' | '), L, doc.y, { width: W });
         }
       });
     }

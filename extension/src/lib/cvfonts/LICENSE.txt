@@ -1,0 +1,2 @@
+Montserrat, DM Sans and Lora: SIL Open Font License 1.1 (https://openfontlicense.org).
+Sources: github.com/JulietaUla/Montserrat, github.com/googlefonts/dm-fonts, github.com/cyrealtype/Lora-Cyrillic

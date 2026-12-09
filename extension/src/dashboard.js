@@ -1,6 +1,7 @@
 // Job-AI dashboard (the extension's main tab). Runs the agents while it's open.
 // Same layout, components and stylesheet as the desktop app: Dashboard / Tracker / Activity tabs,
 // the Setup menu, the welcome + setup tour and the "Ask Job-AI" assistant.
+import './lib/cv_fonts.js';
 import cfg from './shims/config.js';
 import * as store from './lib/store.js';
 import { extractText, toBase64 } from './lib/cvtext.js';
