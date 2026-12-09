@@ -725,6 +725,7 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
     experience: (cv.experience || []).map(j => ({ ...j, bullets: [...(j.bullets || [])] })),
     skills: (cv.skills || []).map(s => ({ ...s })),
     education: (cv.education || []).map(e => ({ ...e })),
+    projects: (cv.projects || []).map(p => ({ ...p, bullets: [...(p.bullets || [])] })),
   };
 
   const uk = opts.uk !== false;
@@ -736,6 +737,12 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
     promoteLicences(out, cv, jdText);
     out.skills = pairAcronyms(out.skills, jdText, opts.matchedKeywords);
     for (const role of out.experience) role.bullets = role.bullets.map((b) => houseStyle(b, uk));
+    // Projects: the ones that fit the advert first (max 3), their own words, best bullets first.
+    const pset = jdKeywordSet(focusJD(jdText, 3000));
+    out.projects = out.projects
+      .map((p, i) => ({ p, i, s: bulletJDScore([p.title, ...p.bullets].join(' '), pset) }))
+      .sort((a, z) => z.s - a.s || a.i - z.i).slice(0, 3)
+      .map(({ p }) => ({ ...p, bullets: rankBullets(p.bullets, pset, 1, 3).map((b) => houseStyle(b, uk)) }));
     return t;
   };
 
@@ -798,6 +805,7 @@ function structuredText(t) {
     ...(t.experience || []).flatMap((j) => [j.title, j.company, ...(j.bullets || [])]),
     ...(t.skills || []).map((s) => `${s.label || ''} ${s.items || ''}`),
     ...(t.education || []).map((e) => Object.values(e || {}).filter((v) => typeof v === 'string').join(' ')),
+    ...(t.projects || []).flatMap((p) => [p.title, ...(p.bullets || [])]),
   ].filter(Boolean).join('\n');
 }
 

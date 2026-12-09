@@ -566,6 +566,27 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
 
     // ── 3. Relevant Experience ───────────────────────────────────────────────
     const roles = (Array.isArray(cv.experience) ? cv.experience : []).filter((j) => j && j.title);
+    // ── Projects (and extracurricular) ───────────────────────────────────────
+    // For someone with little work history this is their evidence, so it goes before
+    // Relevant Experience; otherwise it follows it.
+    const projects = (Array.isArray(cv.projects) ? cv.projects : []).filter((p) => p && String(p.title || '').trim());
+    const projectsFirst = projects.length && (roles.length <= 1 || careerYears(cv) < 2);
+    const projectSection = () => {
+      if (!projects.length) return;
+      sectionHeading(projectsFirst ? 'Relevant Projects' : 'Projects');
+      projects.forEach((pr, idx) => {
+        doc.font(F.sans).fontSize(SIZE);
+        const firstH = pr.bullets && pr.bullets[0] ? doc.heightOfString(String(pr.bullets[0]), { width: W - 15, lineGap: GAP }) : 0;
+        ensureSpace(24 + firstH);
+        if (idx > 0) doc.moveDown(0.45);
+        const line = [String(pr.title).trim(), String(pr.dates || '').trim()].filter(Boolean).join(' | ');
+        doc.font(F.sansBold).fontSize(10).fillColor(INK).text(line, L, doc.y, { width: W });
+        doc.moveDown(0.25);
+        for (const b of (pr.bullets || [])) if (String(b).trim()) bullet(String(b).trim());
+      });
+    };
+
+    if (projectsFirst) projectSection();
     if (roles.length) {
       sectionHeading('Relevant Experience');
       roles.forEach((job, idx) => {
@@ -588,6 +609,8 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
         for (const b of (job.bullets || [])) if (String(b).trim()) bullet(String(b).trim());
       });
     }
+
+    if (!projectsFirst) projectSection();
 
     // ── 4. Education ─────────────────────────────────────────────────────────
     // No dates of study: they only tell a recruiter someone's age.
@@ -642,6 +665,9 @@ async function writeOnePagePDF(cv, outputPath, options = {}) {
   for (let pass = 0; pass < 3; pass++) {
     for (let i = roles.length - 1; i >= 1; i--) steps.push(() => { if ((roles[i].bullets || []).length > 1) { roles[i].bullets.pop(); return true; } return false; });
   }
+  const projs = work.projects || [];
+  for (let i = projs.length - 1; i >= 0; i--) steps.push(() => { if (projs[i] && (projs[i].bullets || []).length > 1) { projs[i].bullets = projs[i].bullets.slice(0, 1); return true; } return false; });
+  if (roles.length >= 2) steps.push(() => { if (projs.length > 1) { work.projects = projs.splice(0, 1); return true; } return false; });
   steps.push(() => { if ((work.strengths || []).length > 2) { work.strengths = work.strengths.slice(0, 2); return true; } return false; });
   steps.push(() => { if ((work.skills || []).length > 2) { work.skills = work.skills.slice(0, 2); return true; } return false; });
   for (let i = roles.length - 1; i >= 2; i--) steps.push(() => { if ((roles[i].bullets || []).length) { roles[i].bullets = []; return true; } return false; });

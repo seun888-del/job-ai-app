@@ -10,6 +10,7 @@
  *     experience: [ { title, company, dates, bullets:[...] } ],
  *     skills:     [ { label, items } ],
  *     education:  [ { title, detail } ],
+ *     projects:   [ { title, dates, bullets:[...] } ],  // projects / extracurricular
  *   }
  *
  * The structured object is rendered by cv_pdf_writer.writeStructuredPDF into the
@@ -77,6 +78,7 @@ const HEAD = {
   experience: /\b(WORK EXPERIENCE|PROFESSIONAL EXPERIENCE|EMPLOYMENT HISTORY|EMPLOYMENT EXPERIENCE|CAREER HISTORY|EXPERIENCE)\b/i,
   skills:     /\b(TECHNICAL SKILLS|KEY SKILLS|CORE SKILLS|CORE COMPETENCIES|PROFESSIONAL SKILLS|IT SKILLS|SKILLS)\b/i,
   education:  /\b(EDUCATION AND CERTIFICATIONS|EDUCATION & CERTIFICATIONS|EDUCATION|CERTIFICATIONS|QUALIFICATIONS|TRAINING)\b/i,
+  projects:   /\b(KEY PROJECTS|PERSONAL PROJECTS|ACADEMIC PROJECTS|UNIVERSITY PROJECTS|SELECTED PROJECTS|RELEVANT PROJECTS|PROJECTS|EXTRA-?CURRICULAR ACTIVITIES|EXTRA-?CURRICULAR)\b/i,
   strengths:  /\b(CORE STRENGTHS|KEY STRENGTHS|STRENGTHS|CAREER HIGHLIGHTS|HIGHLIGHTS|KEY ACHIEVEMENTS|SELECTED ACHIEVEMENTS|ACHIEVEMENTS)\b/i,
 };
 
@@ -99,7 +101,8 @@ function isHeadingLine(line) {
 function classifyHeading(line) {
   const t = line.trim();
   // Order matters: education regex contains "EDUCATION" which must win over generic
-  for (const key of ['profile', 'experience', 'skills', 'education', 'strengths']) {
+  // Projects before experience: "KEY PROJECTS" must not fall through to nothing.
+  for (const key of ['profile', 'projects', 'experience', 'skills', 'education', 'strengths']) {
     if (HEAD[key].test(t)) return key;
   }
   return null;
@@ -296,7 +299,30 @@ function parseCV(cvText, opts = {}) {
     }
   }
 
-  return { name, subtitle, contact, profile, strengths, experience, skills, education };
+  // ── Projects (graduates' alternative to work history) ──────────────────────
+  // A short line that is not a sentence starts a project; bullets and sentences describe it.
+  const projects = [];
+  for (const raw of (sections.projects || [])) {
+    const line = raw.trim();
+    if (!line) continue;
+    const cur = projects[projects.length - 1];
+    if (isBullet(line)) { if (cur) cur.bullets.push(stripBullet(line)); else projects.push({ title: stripBullet(line), dates: '', bullets: [] }); continue; }
+    if (cur && !cur.dates && !cur.bullets.length && isDateLine(line)) { cur.dates = line.replace(/\s{2,}/g, ' '); continue; }
+    const startsProject = line.length <= 90 && !/[.!?]["'’)\]]?$/.test(line) && /^[A-Z0-9]/.test(line);
+    const prev = cur && cur.bullets[cur.bullets.length - 1];
+    if (startsProject && (!cur || cur.bullets.length || !prev)) {
+      const tail = DATE_TAIL.exec(line);
+      projects.push(tail && tail.index > 2
+        ? { title: line.slice(0, tail.index).trim().replace(/[\s,|–—-]+$/, ''), dates: tail[1].trim(), bullets: [] }
+        : { title: line, dates: '', bullets: [] });
+    } else if (cur) {
+      if (prev && !/[.!?]["'’)\]]?\s*$/.test(prev) && /^[a-z]/.test(line)) cur.bullets[cur.bullets.length - 1] += ' ' + line;
+      else cur.bullets.push(line);
+    }
+  }
+  for (const p of projects) p.bullets = p.bullets.map((b) => b.replace(/\s{2,}/g, ' ').trim()).filter(Boolean);
+
+  return { name, subtitle, contact, profile, strengths, experience, skills, education, projects };
 }
 
 module.exports = { parseCV };
