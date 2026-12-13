@@ -283,8 +283,10 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 .pack-match { font-variant-numeric: tabular-nums; }
 .pack-x { margin: 0; flex: 0 0 auto; }
 .pack-body { padding: 18px 22px 28px; overflow: auto; display: flex; flex-direction: column; gap: 18px; font-size: 14px; line-height: 1.55; }
-.pack-docs { display: flex; flex-wrap: wrap; gap: 8px; }
+.pack-docs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .pack-docs > * { margin: 0; }
+/* View CV, View cover letter and Open the advert: one size, sharing the row evenly. */
+.pack-docs > button, .pack-docs > a { margin: 0 !important; vertical-align: top; flex: 1 1 0; min-width: max-content; box-sizing: border-box; height: 42px; padding: 0 14px; font-size: 14px; font-weight: 600; line-height: 1; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
 .pack-link { display: inline-flex; align-items: center; text-decoration: none; padding: 0 14px; border-radius: 8px; border: 1px solid var(--border-strong, #cfd5e1); color: var(--text, #1c1b17); font-weight: 600; font-size: 14px; }
 .pack-sec { border-top: 1px solid var(--border, #e3e6ee); padding-top: 16px; }
 .pack-sec p { margin: 0 0 8px; }
