@@ -4,43 +4,22 @@
 
 const cfg = require('../config');
 const { llmAvailable, llmChat } = require('../../src/services/llm');
+const { savedAnswerFor } = require('./question_ai');
 
 const J = (min, max) => new Promise(r => setTimeout(r, min + Math.random() * (max - min)));
 
 // ── ATS detection by URL ───────────────────────────────────────────────────
-function detectATS(url) {
-  const u = (url || '').toLowerCase();
-  if (u.includes('greenhouse.io') || u.includes('boards.greenhouse'))   return 'greenhouse';
-  if (u.includes('lever.co') || u.includes('jobs.lever'))               return 'lever';
-  if (u.includes('ashbyhq.com') || u.includes('jobs.ashbyhq'))         return 'ashby';
-  if (u.includes('smartrecruiters.com'))                                 return 'smartrecruiters';
-  if (u.includes('workable.com'))                                        return 'workable';
-  if (u.includes('breezy.hr'))                                           return 'breezy';
-  if (u.includes('teamtailor.com'))                                      return 'teamtailor';
-  if (u.includes('recruitee.com'))                                       return 'recruitee';
-  if (u.includes('pinpointhq.com'))                                      return 'pinpoint';
-  if (u.includes('careers-page.com'))                                    return 'manatal';
-  if (u.includes('bamboohr.com'))                                        return 'bamboohr';
-  if (u.includes('jobvite.com') || u.includes('hire.jobvite'))          return 'jobvite';
-  if (u.includes('jazz.co') || u.includes('hire.jazz'))                 return 'jazz';
-  if (u.includes('workday') || u.includes('myworkdayjobs.com'))         return 'workday';
-  if (u.includes('taleo.net'))                                           return 'taleo';
-  if (u.includes('successfactors') || u.includes('sap.com/careers'))    return 'successfactors';
-  if (u.includes('icims.com'))                                           return 'icims';
-  if (u.includes('adp.com') || u.includes('workforcenow.adp'))          return 'adp';
-  if (u.includes('rippling.com'))                                        return 'rippling';
-  if (u.includes('personio.'))                                           return 'personio';
-  return 'generic';
-}
+// Site details (which system a link is, buttons, "thank you" wording) live in ats_recipes.js,
+// which the extension can update from our server without a new release.
+const recipes = require('./ats_recipes');
+const R = () => recipes.get();
+function detectATS(url) { return recipes.detect(url); }
 
-// ATS we can fill without a pre-existing account
-const SUPPORTED_ATS = new Set([
-  'greenhouse', 'lever', 'ashby', 'smartrecruiters', 'workable',
-  'breezy', 'teamtailor', 'recruitee', 'pinpoint', 'bamboohr', 'jobvite', 'jazz', 'manatal',
-]);
+// ATS we can fill without a pre-existing account (read live, so server changes apply).
+const SUPPORTED_ATS = { has: (ats) => recipes.has('supported', ats) };
 
 // ATS that require the candidate to already have an account — skip these
-const ACCOUNT_REQUIRED_ATS = new Set(['workday', 'taleo', 'successfactors', 'adp', 'icims', 'oracle', 'rippling']);
+const ACCOUNT_REQUIRED_ATS = { has: (ats) => recipes.has('account_required', ats) };
 
 // ── Main entry point ───────────────────────────────────────────────────────
 // Call this after navigating to (or opening) the ATS apply page.
@@ -52,11 +31,19 @@ const ACCOUNT_REQUIRED_ATS = new Set(['workday', 'taleo', 'successfactors', 'adp
 const _answerCache = new Map();
 // The company whose form is being filled ("previously worked here?" is checked against it).
 let _formCompany = '';
+// Why the last form stopped ({ ats, step, reason, fields }), for the agent's log.
+let _lastFailure = null;
+// When this form was opened: Greenhouse is never submitted sooner than 11 seconds after.
+let _formStartedAt = 0;
+let _lastAnswers = [];
 
 async function fillExternalForm(page, job, resumePath, ats, opts = {}) {
   const dryRun = opts.submit === false;
   _answerCache.clear();
   _formCompany = String((job && job.company) || '');
+  _lastFailure = null;
+  _formStartedAt = Date.now();
+  _lastAnswers = [];
   // No NHS details (US users never see that page): take work history and education from
   // the CV, so "Current company", "School" and employment-gap questions get answered.
   if (job && job.cvText) {
@@ -81,20 +68,14 @@ async function fillExternalForm(page, job, resumePath, ats, opts = {}) {
   // a form field to render (SPA apply pages, e.g. SmartRecruiters, load async).
   // The form already on screen (Breezy and Manatal open straight on it): no Apply button to press.
   const formShown = await page.evaluate(() => [...document.querySelectorAll('input[type="email"], input[name*="email" i], input[placeholder*="email" i]')].some((e) => e.offsetParent)).catch(() => false);
-  if (!formShown && ['greenhouse', 'lever', 'ashby', 'smartrecruiters', 'workable', 'breezy', 'teamtailor', 'recruitee', 'manatal'].includes(ats)) {
-    for (const sel of [
-      'button:has-text("I\'m interested")', 'a:has-text("I\'m interested")',
-      'a:has-text("Apply for this job")', 'button:has-text("Apply for this job")',
-      'a:has-text("Apply for this position")', 'button:has-text("Apply for this position")',
-      'a:has-text("Apply now")', 'button:has-text("Apply now")',
-      'button:has-text("Apply")', 'a:has-text("Apply")',
-      '.application-button', '[data-qa="btn-apply-bottom"]',
-    ]) {
+  if (!formShown && recipes.has('apply_click', ats)) {
+    const applySkip = new RegExp(R().apply_skip, 'i');
+    for (const sel of R().apply_buttons) {
       try {
         const btn = await page.$(sel);
         // "Apply using LinkedIn / Indeed / Google" signs in somewhere else: never press those.
         const label = btn ? String(await btn.evaluate((e) => e.innerText || e.getAttribute('aria-label') || '').catch(() => '')) : '';
-        if (/linkedin|indeed|google|facebook|seek|sign ?in|log ?in/i.test(label)) continue;
+        if (applySkip.test(label)) continue;
         if (btn && await btn.isVisible()) {
           await Promise.all([page.waitForLoadState('domcontentloaded').catch(() => {}), btn.click()]);
           await J(1500, 2500);
@@ -118,8 +99,22 @@ async function fillExternalForm(page, job, resumePath, ats, opts = {}) {
   for (let step = 0; step < MAX_STEPS; step++) {
     await J(1000, 2000);
     console.log(`  [ATS] ${ats} form step ${step + 1}${dryRun ? ' (dry run)' : ''}`);
+    // A "prove you're human" page instead of the form (SmartRecruiters shows one after many
+    // visits): nothing to fill. Report it so the job waits for the user; never try to get past it.
+    if (await _captchaBlocks(page)) {
+      console.log('  [ATS] ⚠ The site is showing a human check instead of the form. NOT filled, NOT sent.');
+      lastOutcome = step === 0 ? 'check_first' : 'captcha';
+      return false;
+    }
 
     await _uploadResume(page, resumePath);
+    // Ashby reads the CV ("Autofilling key fields...") and redraws the form: wait for that to end.
+    if (step === 0 && ats === 'ashby') {
+      await page.waitForFunction(() => {
+        const spin = document.querySelector('[class*="autofill"] [role="progressbar"], [class*="autofill"] [class*="pending"][data-state="visible"]');
+        return !spin || spin.offsetParent === null;
+      }, null, { timeout: 10000 }).catch(() => {});
+    }
     // Let a CV-import autofill/re-render settle before typing — some ATSes
     // (Workable) parse the CV and rebuild the form, which briefly detaches the
     // name/email fields; typing into them mid-rebuild silently fails.
@@ -130,7 +125,8 @@ async function fillExternalForm(page, job, resumePath, ats, opts = {}) {
     // appears only after "Do you have 1+ year experience? → Yes"), and such
     // fields render late — after the text pass, sometimes 15s+ in. Keep polling
     // and re-filling until required fields stay filled across two clean checks.
-    await _ensureRequiredFilled(page, job);
+    const stillEmpty = await _ensureRequiredFilled(page, job).catch(() => []);
+    if (stillEmpty && stillEmpty.length) _lastFailure = { ats, step: step + 1, reason: 'empty_required', fields: stillEmpty.slice(0, 6) };
 
     if (dryRun) {
       // Fill this step, then either advance to the next or, if this was the last
@@ -167,7 +163,15 @@ async function _uploadResume(page, resumePath) {
   ];
   for (const sel of sels) {
     try {
-      const fi = await page.$(sel);
+      // Never a photo box: an input that only takes images (SmartRecruiters has one above its
+      // CV upload) gets the CV rejected and leaves the real CV box empty.
+      let fi = null;
+      for (const c of await page.$$(sel).catch(() => [])) {
+        const accept = String(await c.getAttribute('accept').catch(() => '') || '').toLowerCase();
+        const photo = await c.evaluate((el) => /photo|avatar|picture|image/i.test((el.id || '') + ' ' + (el.name || '') + ' ' + (el.closest('[class*="photo" i],[class*="avatar" i]') ? 'photo' : ''))).catch(() => false);
+        if (photo || (accept && !/pdf|doc|\*|application/.test(accept) && /image|\.(png|jpe?g|gif|bmp|webp)/.test(accept))) continue;
+        fi = c; break;
+      }
       if (fi) {
         const already = await fi.evaluate(el => el.files?.length || 0).catch(() => 0);
         if (!already) {
@@ -195,6 +199,52 @@ async function _cancelParsedEntries(page) {
     console.log('  [ATS] Closed an unfinished entry SmartRecruiters made from the CV');
     await J(800, 1200);
   }
+}
+
+// SmartRecruiters' own fields (inside its web components):
+//  - Phone sits next to a dial-code picker already on +44 (or the user's country), and the
+//    site rejects the number with its leading 0, so the 0 goes.
+//  - City only accepts a place picked from its suggestions: type the city, pick the match.
+async function _smartRecruitersExtras(page, location, phone) {
+  try {
+    const tel = await page.$('input[type="tel"]');
+    // SmartRecruiters' phone box always comes with its own dial-code picker.
+    if (tel && phone) {
+      const cur = String(await tel.inputValue().catch(() => '')).trim();
+      const want = String(phone).replace(/[^\d+]/g, '').replace(/^\+\d{1,3}/, '').replace(/^0/, '');
+      if (want && cur.replace(/\D/g, '') !== want) { await _setValue(tel, want); console.log('  [ATS] Phone entered without the leading 0 (dial code already chosen)'); }
+    }
+  } catch (_) {}
+  const city = String(location || '').split(',')[0].trim();
+  if (!city) return;
+  try {
+    // The City box: label "City" in the same component as its input.
+    const found = await page.evaluate(() => {
+      const walk = (root) => { for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) { const r = walk(el.shadowRoot); if (r) return r; }
+        if (el.tagName === 'INPUT' && el.labels && el.labels[0] && /^\s*(city|town|city or town|location)\s*\*?\s*$/i.test(el.labels[0].innerText || '')) { el.setAttribute('data-jobai-city', '1'); return el.value || 'empty'; }
+      } return null; };
+      return walk(document);
+    }).catch(() => null);
+    if (!found || (found !== 'empty' && found.toLowerCase().includes(city.toLowerCase()))) return;
+    const box = await page.$('input[data-jobai-city]');
+    if (!box) return;
+    await _setValue(box, city);
+    for (let i = 0; i < 8; i++) {
+      await J(600, 900);
+      const opts = page.locator('[role="option"]').filter({ visible: true });
+      const n = await opts.count().catch(() => 0);
+      if (!n) continue;
+      const exact = page.locator('[role="option"]').filter({ visible: true }).filter({ hasText: new RegExp('^\\s*' + city.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i') });
+      const pick = (await exact.count().catch(() => 0)) ? exact.first() : opts.first();
+      const label = String(await pick.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+      await pick.click().catch(() => {});
+      const got = String(await box.inputValue().catch(() => '')).trim();
+      console.log(`  [ATS] City → "${(got || label).slice(0, 50)}"`);
+      return;
+    }
+    console.log(`  [ATS] ⚠ City: no suggestion came up for "${city}"`);
+  } catch (_) {}
 }
 
 // Set an input's value reliably. Playwright fill() is React-aware (uses the
@@ -247,9 +297,15 @@ function _findEmptyRequired(page) {
       return !!(v && v.textContent.trim());
     };
     const out = [], seen = new Set();
-    for (const e of document.querySelectorAll('input, textarea, select')) {
+    // Also inside open shadow roots (SmartRecruiters builds its form from web components).
+    for (const e of ((sel) => { const out = [...document.querySelectorAll(sel)]; const walk = (r) => { for (const h of r.querySelectorAll('*')) if (h.shadowRoot) { out.push(...h.shadowRoot.querySelectorAll(sel)); walk(h.shadowRoot); } }; walk(document); return out; })('input, textarea, select')) {
       if (['hidden', 'file', 'submit', 'button'].includes(e.type) || /recaptcha|captcha/i.test(e.name || '') || !shown(e)) continue;
-      if (!(e.required || e.getAttribute('aria-required') === 'true')) continue;
+      // Ashby marks a required question on its label's class (_required_...), not on the input.
+      const labEl = (e.id && document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) || e.closest('label');
+      const entry = e.closest('[class*="fieldEntry"]');
+      const entryLab = entry && entry.querySelector('label, legend');
+      const classReq = /required/i.test(String((labEl && labEl.className) || '')) || /required/i.test(String((entryLab && entryLab.className) || ''));
+      if (!(e.required || e.getAttribute('aria-required') === 'true' || classReq)) continue;
       if (e.type === 'radio' || e.type === 'checkbox') {
         if (seen.has(e.name)) continue;
         seen.add(e.name);
@@ -424,8 +480,8 @@ async function _fillStep(page, job) {
           rightToWorkCountries } = cfg.APPLICANT;
 
   const knownFields = [
-    { val: firstName,                         sels: ['input[name="first_name"]', 'input[name="firstname"]', 'input[id*="first_name" i]', 'input[id*="firstName" i]', 'input[placeholder*="First name" i]', 'input[autocomplete="given-name"]'] },
-    { val: lastName,                          sels: ['input[name="last_name"]',  'input[name="lastname"]',  'input[id*="last_name" i]',  'input[id*="lastName" i]',  'input[placeholder*="Last name" i]',  'input[autocomplete="family-name"]'] },
+    { val: firstName,                         sels: ['input[name="first_name"]', 'input[name="firstname"]', 'input[id*="first_name" i]', 'input[id*="firstName" i]', 'input[id*="first-name" i]', 'input[placeholder*="First name" i]', 'input[autocomplete="given-name"]'] },
+    { val: lastName,                          sels: ['input[name="last_name"]',  'input[name="lastname"]',  'input[id*="last_name" i]',  'input[id*="lastName" i]',  'input[id*="last-name" i]',  'input[placeholder*="Last name" i]',  'input[autocomplete="family-name"]'] },
     { val: `${firstName} ${lastName}`.trim(), sels: ['input[name="full_name"]',  'input[name="name"]',      'input[id*="full_name" i]',  'input[placeholder*="Full name" i]',  'input[autocomplete="name"]'] },
     { val: email,                             sels: ['input[type="email"]', 'input[name*="email" i]', 'input[id*="email" i]', 'input[placeholder*="Email" i]', 'input[autocomplete="email"]'] },
     { val: phone,                             sels: ['input[type="tel"]',   'input[name*="phone" i]', 'input[id*="phone" i]', 'input[placeholder*="Phone" i]', 'input[placeholder*="Mobile" i]', 'input[autocomplete="tel"]'] },
@@ -452,6 +508,12 @@ async function _fillStep(page, job) {
       } catch (_) {}
     }
   }
+
+  // "Confirm your email" boxes (the email selectors above only fill the first box).
+  if (email) for (const el of await page.$$('input[type="email"], input[id*="confirm-email" i], input[name*="confirm" i][name*="email" i]').catch(() => [])) {
+    try { if (await el.isVisible() && !(await el.inputValue().catch(() => ''))) await _setValue(el, email); } catch (_) {}
+  }
+  if (/smartrecruiters\.com/.test(page.url())) await _smartRecruitersExtras(page, location, phone);
 
   // Yes/No answered first: the answer decides which follow-up questions appear.
   await _answerYesNoButtons(page, job);
@@ -536,7 +598,7 @@ async function _fillStep(page, job) {
       }).catch(() => ({ question: '', options: [] }));
 
       if (!question || !options.length) continue;
-      const chosen = _pickDropdownOption(question, options) || await _aiPickOption(question, options.map(o => o.text), job);
+      const chosen = _pickDropdownOption(question, options, job) || await _aiPickOption(question, options.map(o => o.text), job);
       if (chosen) {
         const match = options.find(o => o.text === chosen || o.val === chosen)
           || options.find(o => o.text.trim().toLowerCase() === String(chosen).trim().toLowerCase());
@@ -617,7 +679,7 @@ async function _fillStep(page, job) {
       const demo = DEMOGRAPHIC_RE.test(legend) || (texts.some(t => /prefer not|decline|choose not/i.test(t)) && texts.some(t => /\b(man|woman|male|female|asian|white|black|hispanic|veteran|disabilit)/i.test(t)));
       let chosen = demo
         ? texts.find(t => /prefer not|decline|don.?t wish|do not wish|rather not|choose not|not to (say|answer|disclose)/i.test(t))
-        : _pickRadioOption(legend, texts) || await _aiPickOption(legend, texts, job);
+        : _pickRadioOption(legend, texts, job) || await _aiPickOption(legend, texts, job);
       if (demo && !chosen) continue;
       // Last resort for a REQUIRED yes/no radio the rules and AI both left blank:
       // the affirmative, but only for a willingness/ability question. A blank required
@@ -733,13 +795,25 @@ async function _fillStep(page, job) {
       const info = await cb.evaluate(el => {
         // An empty id would match label[for=""] (Manatal puts that on every field label): skip it.
         const lab = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label') || el.parentElement;
-        return { text: (lab?.innerText || '').toLowerCase(), id: el.id || '' };
-      }).catch(() => ({ text: '', id: '' }));
-      if (!/agree|consent|terms|accept|gdpr|privacy|data protection|process (your|my) personal (information|data)|i have read|^\s*i understand|acknowledge/i.test(info.text)) continue;
+        const wrap = el.closest('[class*="field"], [class*="question"], fieldset');
+        return { text: (lab?.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase(), id: el.id || '', required: !!(el.required || el.getAttribute('aria-required') === 'true' || (wrap && wrap.querySelector('[class*="required" i]'))) };
+      }).catch(() => ({ text: '', id: '', required: false }));
+      if (!info.text) continue;
       // A future-jobs mailing list is the applicant's choice, not part of applying.
       if (/future (job|role|opportunit|career)|marketing|newsletter|talent (pool|community)|contact me about/i.test(info.text)) continue;
       // Agreeing to text messages (Breezy's "receive informational text messages") is the applicant's choice too.
       if (/text messages?|\bsms\b|whatsapp|receive (texts|messages|calls)|message (&|and) data rates|reply stop/i.test(info.text)) continue;
+      const consent = /agree|consent|terms|accept|gdpr|privacy|data protection|process (your|my) personal (information|data)|i have read|^\s*i understand|acknowledge/i.test(info.text);
+      // Workable's yes/no employer questions (type boolean) are one tick box: ticked only when the
+      // answer is yes, from the user's saved answer first, then the yes/no rules. Never a box that
+      // asks for adjustments, a disability or a criminal record: those are the person's to tell.
+      let tick = consent;
+      if (!tick && info.required && !/adjustment|if you require|disabilit|accommodat|health condition|criminal|conviction|unspent/i.test(info.text)) {
+        const saved = _savedMatch(info.text, 'boolean', ['Yes', 'No'], job);
+        tick = String(saved || _yesNoForQuestion(info.text) || '').toLowerCase() === 'yes';
+        if (tick) console.log(`  [ATS] Tick box "${info.text.substring(0, 45)}" → ticked`);
+      }
+      if (!tick) continue;
       await J(200, 500);
       let done = false;
       try { await cb.check({ timeout: 2000 }); done = await cb.isChecked().catch(() => false); } catch (_) {}
@@ -788,7 +862,7 @@ async function _trySubmit(page, ats) {
   // nothing was sent. Report NOT submitted instead so the caller can retry/skip.
   const empties = await page.evaluate(() => {
     let fields = 0, radios = 0, boxes = 0;
-    for (const el of document.querySelectorAll('input[required], select[required], textarea[required]')) {
+    for (const el of ((sel) => { const out = [...document.querySelectorAll(sel)]; const walk = (r) => { for (const h of r.querySelectorAll('*')) if (h.shadowRoot) { out.push(...h.shadowRoot.querySelectorAll(sel)); walk(h.shadowRoot); } }; walk(document); return out; })('input[required], select[required], textarea[required]')) {
       if (el.offsetParent === null) continue;
       if (el.type === 'radio' || el.type === 'checkbox') continue;
       if (!el.value) fields++;
@@ -801,7 +875,11 @@ async function _trySubmit(page, ats) {
       if (req && !document.querySelector(`input[type="radio"][name="${r.name}"]:checked`)) radios++;
     }
     for (const c of document.querySelectorAll('input[type="checkbox"][required], input[type="checkbox"][aria-required="true"]')) {
-      if (!c.checked) boxes++;
+      if (c.checked) continue;
+      // "Tick this box if you need adjustments": left unticked on purpose, it is still answered.
+      const lbl = ((c.id && document.querySelector(`label[for="${CSS.escape(c.id)}"]`)) || c.closest('label') || c.parentElement || {}).innerText || '';
+      if (/reasonable adjustment|if you require|tick (this|the) box if/i.test(lbl)) continue;
+      boxes++;
     }
     return { fields, radios, boxes };
   }).catch(() => ({ fields: 0, radios: 0, boxes: 0 }));
@@ -810,20 +888,48 @@ async function _trySubmit(page, ats) {
     return false;
   }
 
-  const sels = [
-    'button[type="submit"]', 'input[type="submit"]',
-    'button:has-text("Submit application")', 'button:has-text("Submit Application")',
-    'button:has-text("Submit")', 'button:has-text("Send application")',
-    '[data-qa="btn-submit"]', '.submit-btn',
-  ];
-  if (ats === 'greenhouse') sels.push('button:has-text("Submit Application")');
-  if (ats === 'lever')      sels.push('button:has-text("Submit your application")');
+  // The answers going to the employer, kept with the application so the user can see exactly
+  // what was said before a phone screen. Contact details and the CV/cover letter are left out.
+  _lastAnswers = await page.evaluate(() => {
+    const out = []; const seen = new Set();
+    const clean = (t) => String(t || '').replace(/\s+/g, ' ').replace(/\s*[*✱]\s*$/, '').trim();
+    const qOf = (el) => {
+      if (el.type === 'radio' || el.type === 'checkbox') {
+        const g = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-ui], [class*="field" i], [class*="question" i]');
+        const l = g && (g.querySelector('legend, [id$="_label"], label:not(:has(input))') || {}).innerText;
+        if (l) return clean(l);
+      }
+      const lab = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
+      const wrap = el.closest('fieldset, [class*="field" i], [class*="question" i]');
+      const labText = (l) => { if (!l) return ''; const c = l.cloneNode(true); c.querySelectorAll('select, input, textarea, option').forEach((x) => x.remove()); return c.innerText || c.textContent || ''; };
+      return clean(labText(lab) || el.getAttribute('aria-label') || (wrap && (wrap.querySelector('legend, label') || {}).innerText) || '');
+    };
+    const skip = /^(first|last|full|middle|preferred)? ?name\b|e-?mail|phone|mobile|^address|street|resume|\bcv\b|cover letter|password/i;
+    for (const el of document.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=password]):not([type=submit]):not([type=button]), textarea, select')) {
+      if ((el.type === 'radio' || el.type === 'checkbox') && !el.checked) continue;
+      if (el.type !== 'radio' && el.type !== 'checkbox' && el.offsetParent === null) continue;
+      const q = qOf(el); if (!q || q.length > 300 || skip.test(q)) continue;
+      let a = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '') : (el.type === 'radio' || el.type === 'checkbox') ? clean(((el.closest('label') || {}).innerText) || (el.id && (document.querySelector(`label[for="${CSS.escape(el.id)}"]`) || {}).innerText) || el.value) : String(el.value || '');
+      a = clean(a); if (!a || /^(select|choose|please select)/i.test(a) || a.length > 600) continue;
+      const k = q + '|' + a; if (seen.has(k)) continue; seen.add(k);
+      if (q.toLowerCase() === a.toLowerCase()) continue;
+      out.push({ q: q.slice(0, 200), a: a.slice(0, 600) });
+    }
+    return out.slice(0, 40);
+  }).catch(() => []);
+
+  const sels = [...R().submit_buttons, ...((R().submit_extra || {})[ats] || [])];
+  const words = { success: R().success, validation: R().validation, emailCode: R().email_code, human: R().human_check, error: R().error_page };
 
   for (const sel of sels) {
     try {
       const btn = await page.$(sel);
       if (btn && await btn.isVisible() && await btn.isEnabled()) {
-        await J(500, 1000); await btn.click();
+        // Human pace: a person spends a while on the form and looks it over before Submit.
+        // Rushed sends get Greenhouse's emailed code and Ashby's spam flag far more often.
+        const MIN_FORM = { greenhouse: [12000, 16000], ashby: [12000, 16000], workable: [8000, 12000], lever: [10000, 14000] }[ats] || [6000, 9000];
+        if (_formStartedAt) { const t = Date.now() - _formStartedAt; if (t < MIN_FORM[0]) await J(MIN_FORM[0] - t, MIN_FORM[1] - t); }
+        await J(1200, 2200); if (btn.trustedClick) await btn.trustedClick(); else await btn.click();
         // Cloudflare Turnstile on Workable renders only AFTER the submit click
         // (button flips to "Submitting…" and holds pending a human token). We do
         // not defeat CAPTCHAs — if one appears, skip: report NOT submitted so the
@@ -835,23 +941,28 @@ async function _trySubmit(page, ats) {
         // actually disappearing counts. A stuck "Submitting…" → NOT submitted.
         for (let i = 0; i < 14; i++) {
           await J(1500, 2200);
-          const st = await page.evaluate(() => {
+          const st = await page.evaluate((w) => {
             const t = (document.body?.innerText || '').toLowerCase();
-            // Workable and others also say "Your application has been submitted", "was sent",
-            // "Thank you for your application" or "Application sent".
-            const success = /application (received|submitted|sent)|application (has been|was) (received|submitted|sent)|your application is in\b|thank you for (applying|your application)|thanks for (applying|your application)|successfully applied|successfully submitted|we('| ha)ve received your|application complete/.test(t);
-            const validationError = /please select|please (fill|complete)|this field is required|is required\b|please provide|please enter/.test(t);
+            // Wording comes from the site recipes (ats_recipes.js): "application submitted",
+            // "thank you for applying", "this field is required" and so on.
+            const success = new RegExp(w.success).test(t);
+            const validationError = new RegExp(w.validation).test(t);
             // Recruitee shows only a spinner (no text) while sending: a busy, disabled or blank submit button is still submitting.
             const submitting = !!Array.from(document.querySelectorAll('button')).find(b => /submitting/i.test(b.innerText || ''))
               || !!Array.from(document.querySelectorAll('button[type="submit"], [aria-busy="true"]')).find(b => b.offsetParent && (b.getAttribute('aria-busy') === 'true' || b.disabled || !(b.innerText || '').trim()));
+            // The form gone only counts when the page has real text and no error on it: an error
+            // page, a blank page or a redirect also make the form disappear.
+            const errorPage = new RegExp(w.error).test(t);
             const formGone = !document.querySelector('input[type="email"], input[name*="email" i]')
-              && !Array.from(document.querySelectorAll('button')).some(b => /submit application|submitting/i.test(b.innerText || ''));
-            const turnstile = /verify you are human/i.test(t);
+              && !Array.from(document.querySelectorAll('button')).some(b => /submit application|submitting/i.test(b.innerText || ''))
+              && !errorPage && t.trim().length > 40;
+            const turnstile = new RegExp(w.human, 'i').test(t);
             // Greenhouse: "A verification code was sent to ... enter the 8-character code".
-            const emailCode = /verification code (was|has been) sent|enter the \d+-character code|security code/i.test(t);
-            return { success, validationError, submitting, formGone, turnstile, emailCode };
-          }).catch(() => ({}));
+            const emailCode = new RegExp(w.emailCode, 'i').test(t);
+            return { success: success && !errorPage, validationError, submitting, formGone, turnstile, emailCode, errorPage };
+          }, words).catch(() => ({}));
           if (st.success || st.formGone) { console.log('  [ATS] ✓ Application submitted!'); lastOutcome = 'sent'; return true; }
+          if (st.errorPage) { console.log('  [ATS] ⚠ The site showed an error after Submit. NOT counted as sent.'); lastOutcome = 'unconfirmed'; return false; }
           if (st.emailCode) { console.log('  [ATS] ⚠ The site emailed a code to finish this application. NOT sent.'); lastOutcome = 'email_code'; return false; }
           if (await _captchaBlocks(page)) {
             console.log('  [ATS] ⚠ Human-verification (CAPTCHA) on this form — application NOT sent.');
@@ -892,7 +1003,7 @@ async function submitEmailCode(page, code) {
   await J(500, 900);
   for (const sel of ['button:has-text("Submit application")', 'button:has-text("Submit Application")', 'button[type="submit"]', 'button:has-text("Submit")']) {
     const btn = await page.$(sel).catch(() => null);
-    if (btn && await btn.isVisible().catch(() => false) && await btn.isEnabled().catch(() => false)) { await btn.click().catch(() => {}); break; }
+    if (btn && await btn.isVisible().catch(() => false) && await btn.isEnabled().catch(() => false)) { await J(800, 1600); await (btn.trustedClick ? btn.trustedClick() : btn.click()).catch(() => {}); break; }
   }
   for (let i = 0; i < 15; i++) {
     await J(1500, 2200);
@@ -913,12 +1024,7 @@ async function submitEmailCode(page, code) {
 
 // ── Next/Continue step ─────────────────────────────────────────────────────
 async function _tryNext(page) {
-  for (const sel of [
-    'button:has-text("Next")', 'button:has-text("Continue")',
-    'button:has-text("Next step")', 'button:has-text("Next Step")',
-    'button:has-text("Next: ")', '[data-qa="btn-next"]',
-    'button[type="button"]:has-text("Next")',
-  ]) {
+  for (const sel of R().next_buttons) {
     try {
       const btn = await page.$(sel);
       if (btn && await btn.isVisible() && await btn.isEnabled()) {
@@ -955,6 +1061,18 @@ function _ukDate(d) {
   const m = String(d || '').match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/) || String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (!m) return null;
   return m[1].length === 4 ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(+m[3], +m[2] - 1, +m[1]);
+}
+
+// The user's own answer to this question, given once before (Dashboard questions, phone page):
+// first one worked out for this job before its form opened, then the saved-answers list.
+function _savedMatch(question, kind, optionTexts, job) {
+  const cleanQ = String(question || '').replace(/\s*[*✱]\s*$/, '').trim();
+  if (!cleanQ || !job) return null;
+  if (job._prefilledAnswers && job._prefilledAnswers[cleanQ] != null) return String(job._prefilledAnswers[cleanQ]);
+  const hit = savedAnswerFor({ body: cleanQ, kind, options: (optionTexts || []).map((t) => ({ text: t })) }, job.savedAnswers || []);
+  if (hit === true) return 'Yes';
+  if (hit === false) return 'No';
+  return hit != null ? String(hit) : null;
 }
 
 function _yesNoForQuestion(question) {
@@ -1046,6 +1164,8 @@ async function _buildAnswer(question, fieldType, job) {
 
   const fact = _workFact(question);
   if (fact !== undefined) return fact;
+  const savedText = _savedMatch(question, 'text', null, job);
+  if (savedText) return savedText;
 
   const nameQ = q.replace(/[*✱:]/g, '').trim();
   if (/^(full |legal |your )?name$/.test(nameQ)) return `${firstName} ${lastName}`.trim();
@@ -1188,13 +1308,16 @@ async function _answerComboboxes(page, job) {
         const byId = id => { const e = id && document.getElementById(id); return e ? (e.innerText || '').trim() : ''; };
         const lab = (el.id && document.querySelector(`label[for="${el.id}"]`)) || el.closest('label');
         const alb = el.getAttribute('aria-labelledby') || '';
-        const wrap = el.closest('[class*="field"],[class*="Field"],[class*="question"],[class*="select"]');
-        const wl = wrap && wrap.parentElement && wrap.parentElement.querySelector('label, legend');
+        // Ashby: the question's label and its description sit inside the field entry.
+        const wrap = el.closest('[class*="fieldEntry"],[class*="field"],[class*="Field"],[class*="question"],[class*="select"]');
+        const wl = (wrap && /fieldEntry/.test(wrap.className) && wrap.querySelector('label, legend')) || (wrap && wrap.parentElement && wrap.parentElement.querySelector('label, legend'));
+        const desc = wrap && wrap.querySelector('[class*="description"]');
         const question = (lab?.innerText || (alb ? byId(alb.split(' ')[0]) : '') || el.getAttribute('aria-label') || wl?.innerText || '').trim();
         const control = el.closest('[class*="control"]') || el.parentElement;
         const chosen = control && control.querySelector('[class*="single-value"],[class*="singleValue"],[class*="multi-value"],[class*="multiValue"]');
-        return { question, has: !!(chosen && chosen.textContent.trim()) };
-      }).catch(() => ({ question: '', has: true }));
+        return { question, desc: ((desc && desc.innerText) || '').trim().slice(0, 200), placeholder: el.getAttribute('placeholder') || '', fieldPath: (wrap && wrap.getAttribute('data-field-path')) || '',
+          has: !!(chosen && chosen.textContent.trim()) || !!(el.value && el.value.trim() && el.getAttribute('aria-expanded') === 'false' && el.getAttribute('aria-autocomplete')) };
+      }).catch(() => ({ question: '', desc: '', placeholder: '', fieldPath: '', has: true }));
       if (info.has) continue;
       if (!info.question) { console.log('  [ATS] ⚠ Dropdown with no question text, skipped'); continue; }
       const q = info.question.replace(/\s*\*\s*$/, '');
@@ -1225,10 +1348,20 @@ async function _answerComboboxes(page, job) {
         if (!options.length) { await box.focus().catch(() => {}); await box.press('ArrowDown').catch(() => {}); await J(600, 900); options = await readOptions(); }
       }
       // A short "Location / City" search box, not a question that merely mentions the location.
-      const isLocation = q.length <= 45 && /\b(location|city|town)\b|where.*(live|based)/i.test(q) && !/right to work|visa|sponsor|relocat|willing/i.test(q);
+      // Ashby: its location field ("Which country do you intend to work from?", path
+      // _systemfield_location) and other "Start typing..." boxes.
+      const fullQ = `${q} ${info.desc || ''}`;
+      const isLocation = info.fieldPath === '_systemfield_location'
+        || (/start typing|search/i.test(info.placeholder || '') && /\b(location|city|town|country)\b|work from|where.*(live|based)/i.test(fullQ) && !/right to work|visa|sponsor|relocat|willing|citizen/i.test(q))
+        || (q.length <= 55 && /\b(location|city|town)\b|work from|where.*(live|based)/i.test(q) && !/right to work|visa|sponsor|relocat|willing/i.test(q));
+      const isCountry = !isLocation && !options.length && q.length <= 60 && /\bcountry\b/i.test(q) && !/right to work|visa|sponsor|citizen|eligib/i.test(q);
       if (!options.length || isLocation) {
         // Search-as-you-type dropdowns (e.g. Location): type the answer, then read the matches.
-        const typed = isLocation ? (cfg.APPLICANT.location || '') : '';
+        const home = String(cfg.APPLICANT.location || '').trim();
+        const country = cfg.APPLICANT.country || '';
+        const typed = isLocation ? (home && country && !home.toLowerCase().includes(country.toLowerCase()) ? `${home.split(',')[0].trim()}, ${country}` : home || country)
+          : isCountry ? country
+          : /start typing/i.test(info.placeholder || '') ? (_savedMatch(q, 'text', null, job) || '') : '';
         if (!typed) { console.log(`  [ATS] ⚠ Dropdown would not open: "${q.substring(0, 50)}"`); await box.press('Escape').catch(() => {}); continue; }
         await box.fill(typed).catch(() => {});
         await J(1500, 2200);
@@ -1274,9 +1407,9 @@ async function _answerComboboxes(page, job) {
       // "Have you used Tailscale before?": the honest "not yet" option, never a guessed "Yes".
       else if (/have you (ever )?used|are you (already )?(familiar|a (current )?(user|customer))|used .* before/i.test(q) && options.some(t => /haven.?t|have not|not yet|never|^no\b/i.test(t))) chosen = options.find(t => /haven.?t|have not|not yet|never|^no\b/i.test(t));
       // The agent found it online: never claim a referral, recruiter or event.
-      else if (/how did you (hear|find|learn)|where did you (hear|see|find)|source of (this )?application/i.test(q))
-        chosen = options.find(t => /career(s)? (page|site)|company (web)?site|job board|online|website|internet|search/i.test(t)) || options.find(t => /^other\b/i.test(t)) || null;
-      if (!chosen) chosen = _pickDropdownOption(q, options.map(t => ({ val: t, text: t })));
+      else if (/how did you (hear|find|learn)|where did you (hear|see|find)|source of (this )?application|which (organisation|organization|agency|partner|recruitment) source/i.test(q))
+        chosen = options.find(t => /career(s)? (page|site)|company (web)?site|job board|online|website|internet|search/i.test(t)) || options.find(t => /^none of the above\b/i.test(t)) || options.find(t => /^other\b/i.test(t)) || null;
+      if (!chosen) chosen = _pickDropdownOption(q, options.map(t => ({ val: t, text: t })), job);
       if (!chosen && !DEMOGRAPHIC_RE.test(q)) chosen = await _aiPickOption(q, options, job);
       if (!chosen) { console.log(`  [ATS] ⚠ No answer for dropdown: "${q.substring(0, 50)}" [${options.slice(0, 4).join(' / ').substring(0, 80)}]`); await box.press('Escape').catch(() => {}); continue; }
 
@@ -1375,10 +1508,12 @@ function _pickRegionOption(region, options) {
     || options.find((o) => new RegExp(`\\b${n.replace(/é/g, 'e')}\\b|\\(${c}\\)`).test(norm(o.text))))?.text || null;
 }
 
-function _pickDropdownOption(question, options) {
+function _pickDropdownOption(question, options, job) {
   const q = (question || '').toLowerCase();
   const loc = _pickLocationOption(question, options.map(o => o.text));
   if (loc) return loc;
+  const saved = _savedMatch(question, 'choice', options.map(o => o.text), job);
+  if (saved) return saved;
   const yn = _yesNoForQuestion(question);
   if (yn === 'yes') return options.find(o => /^\s*yes\b/i.test(o.text))?.text || options.find(o => /authoris|eligible|citizen/i.test(o.text))?.text || null;
   if (yn === 'no')  return options.find(o => /^\s*no\b/i.test(o.text))?.text || null;
@@ -1409,10 +1544,12 @@ function _pickDropdownOption(question, options) {
 }
 
 // ── Rule-based radio picker ────────────────────────────────────────────────
-function _pickRadioOption(question, optionTexts) {
+function _pickRadioOption(question, optionTexts, job) {
   const q = (question || '').toLowerCase();
   const loc = _pickLocationOption(question, optionTexts);
   if (loc) return loc;
+  const saved = _savedMatch(question, 'choice', optionTexts, job);
+  if (saved) return saved;
   const yn = _yesNoForQuestion(question);
   if (yn === 'yes') return optionTexts.find(t => /^\s*yes\b/i.test(t)) || null;
   if (yn === 'no')  return optionTexts.find(t => /^\s*no\b/i.test(t)) || null;
@@ -1666,4 +1803,4 @@ function formUrl(url) {
   return ba ? `${ba[1]}/apply` : url;
 }
 
-module.exports = { detectATS, SUPPORTED_ATS, ACCOUNT_REQUIRED_ATS, fillExternalForm, submitEmailCode, listOpenQuestions, answerQuestions, formUrl, lastSubmitOutcome: () => lastOutcome, _yesNoForQuestion, _pickRadioOption, _pickDropdownOption };
+module.exports = { humanCheckShown: (page) => _captchaBlocks(page), detectATS, SUPPORTED_ATS, ACCOUNT_REQUIRED_ATS, fillExternalForm, submitEmailCode, listOpenQuestions, answerQuestions, formUrl, lastSubmitOutcome: () => lastOutcome, lastFailureDetail: () => _lastFailure, lastAnswers: () => _lastAnswers, _yesNoForQuestion, _pickRadioOption, _pickDropdownOption };

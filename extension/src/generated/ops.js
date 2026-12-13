@@ -3,8 +3,20 @@
 module.exports = {
   "f9cd39cab3ccc": () => [...document.querySelectorAll('input[type="email"], input[name*="email" i], input[placeholder*="email" i]')].some((e) => e.offsetParent),
   "f83792ed2ff26": (e) => e.innerText || e.getAttribute('aria-label') || '',
+  "ff90831405238": () => {
+        const spin = document.querySelector('[class*="autofill"] [role="progressbar"], [class*="autofill"] [class*="pending"][data-state="visible"]');
+        return !spin || spin.offsetParent === null;
+      },
+  "f049b868e2a89": (el) => /photo|avatar|picture|image/i.test((el.id || '') + ' ' + (el.name || '') + ' ' + (el.closest('[class*="photo" i],[class*="avatar" i]') ? 'photo' : '')),
   "f93d8a3ef8df9": el => el.files?.length || 0,
-  "f50f30538e390": () => {
+  "f8d96a245abb5": () => {
+      const walk = (root) => { for (const el of root.querySelectorAll('*')) {
+        if (el.shadowRoot) { const r = walk(el.shadowRoot); if (r) return r; }
+        if (el.tagName === 'INPUT' && el.labels && el.labels[0] && /^\s*(city|town|city or town|location)\s*\*?\s*$/i.test(el.labels[0].innerText || '')) { el.setAttribute('data-jobai-city', '1'); return el.value || 'empty'; }
+      } return null; };
+      return walk(document);
+    },
+  "fc84938ecdb6b": () => {
     const shown = (e) => !!(e.offsetParent || (e.labels && [...e.labels].some(l => l.offsetParent)));
     const textOf = (e) => {
       const l = (e.id && document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) || e.closest('label');
@@ -19,9 +31,15 @@ module.exports = {
       return !!(v && v.textContent.trim());
     };
     const out = [], seen = new Set();
-    for (const e of document.querySelectorAll('input, textarea, select')) {
+    // Also inside open shadow roots (SmartRecruiters builds its form from web components).
+    for (const e of ((sel) => { const out = [...document.querySelectorAll(sel)]; const walk = (r) => { for (const h of r.querySelectorAll('*')) if (h.shadowRoot) { out.push(...h.shadowRoot.querySelectorAll(sel)); walk(h.shadowRoot); } }; walk(document); return out; })('input, textarea, select')) {
       if (['hidden', 'file', 'submit', 'button'].includes(e.type) || /recaptcha|captcha/i.test(e.name || '') || !shown(e)) continue;
-      if (!(e.required || e.getAttribute('aria-required') === 'true')) continue;
+      // Ashby marks a required question on its label's class (_required_...), not on the input.
+      const labEl = (e.id && document.querySelector(`label[for="${CSS.escape(e.id)}"]`)) || e.closest('label');
+      const entry = e.closest('[class*="fieldEntry"]');
+      const entryLab = entry && entry.querySelector('label, legend');
+      const classReq = /required/i.test(String((labEl && labEl.className) || '')) || /required/i.test(String((entryLab && entryLab.className) || ''));
+      if (!(e.required || e.getAttribute('aria-required') === 'true' || classReq)) continue;
       if (e.type === 'radio' || e.type === 'checkbox') {
         if (seen.has(e.name)) continue;
         seen.add(e.name);
@@ -221,10 +239,11 @@ module.exports = {
         const ll   = el.closest('.application-question')?.querySelector('.application-label');
         return (lab?.innerText || (alb ? byId(alb.split(' ')[0]) : '') || ll?.innerText || wl?.innerText || el.placeholder || el.getAttribute('aria-label') || '').trim();
       },
-  "ff3c3e21139be": el => {
+  "f566ac2a7bd40": el => {
         // An empty id would match label[for=""] (Manatal puts that on every field label): skip it.
         const lab = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label') || el.parentElement;
-        return { text: (lab?.innerText || '').toLowerCase(), id: el.id || '' };
+        const wrap = el.closest('[class*="field"], [class*="question"], fieldset');
+        return { text: (lab?.innerText || '').replace(/\s+/g, ' ').trim().toLowerCase(), id: el.id || '', required: !!(el.required || el.getAttribute('aria-required') === 'true' || (wrap && wrap.querySelector('[class*="required" i]'))) };
       },
   "fb76b21ebf7e0": el => { const l = el.closest('label') || el.parentElement; (l || el).click(); },
   "f03b4b2773ef4": el => { el.checked = true; el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); },
@@ -237,9 +256,9 @@ module.exports = {
     const challenge = [...document.querySelectorAll('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"], iframe[title*="challenge" i], iframe[src*="hcaptcha"], iframe[src*="challenges.cloudflare.com"], iframe[src*="captcha-delivery"]')].some(shown);
     return challenge || /verify you are human|slide right to secure|are you a robot/i.test(document.body?.innerText || '');
   },
-  "f635c2c739280": () => {
+  "ffd89d6940a51": () => {
     let fields = 0, radios = 0, boxes = 0;
-    for (const el of document.querySelectorAll('input[required], select[required], textarea[required]')) {
+    for (const el of ((sel) => { const out = [...document.querySelectorAll(sel)]; const walk = (r) => { for (const h of r.querySelectorAll('*')) if (h.shadowRoot) { out.push(...h.shadowRoot.querySelectorAll(sel)); walk(h.shadowRoot); } }; walk(document); return out; })('input[required], select[required], textarea[required]')) {
       if (el.offsetParent === null) continue;
       if (el.type === 'radio' || el.type === 'checkbox') continue;
       if (!el.value) fields++;
@@ -252,25 +271,60 @@ module.exports = {
       if (req && !document.querySelector(`input[type="radio"][name="${r.name}"]:checked`)) radios++;
     }
     for (const c of document.querySelectorAll('input[type="checkbox"][required], input[type="checkbox"][aria-required="true"]')) {
-      if (!c.checked) boxes++;
+      if (c.checked) continue;
+      // "Tick this box if you need adjustments": left unticked on purpose, it is still answered.
+      const lbl = ((c.id && document.querySelector(`label[for="${CSS.escape(c.id)}"]`)) || c.closest('label') || c.parentElement || {}).innerText || '';
+      if (/reasonable adjustment|if you require|tick (this|the) box if/i.test(lbl)) continue;
+      boxes++;
     }
     return { fields, radios, boxes };
   },
-  "f0a6c469d8a17": () => {
+  "f6d7341643715": () => {
+    const out = []; const seen = new Set();
+    const clean = (t) => String(t || '').replace(/\s+/g, ' ').replace(/\s*[*✱]\s*$/, '').trim();
+    const qOf = (el) => {
+      if (el.type === 'radio' || el.type === 'checkbox') {
+        const g = el.closest('fieldset, [role="radiogroup"], [role="group"], [data-ui], [class*="field" i], [class*="question" i]');
+        const l = g && (g.querySelector('legend, [id$="_label"], label:not(:has(input))') || {}).innerText;
+        if (l) return clean(l);
+      }
+      const lab = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
+      const wrap = el.closest('fieldset, [class*="field" i], [class*="question" i]');
+      const labText = (l) => { if (!l) return ''; const c = l.cloneNode(true); c.querySelectorAll('select, input, textarea, option').forEach((x) => x.remove()); return c.innerText || c.textContent || ''; };
+      return clean(labText(lab) || el.getAttribute('aria-label') || (wrap && (wrap.querySelector('legend, label') || {}).innerText) || '');
+    };
+    const skip = /^(first|last|full|middle|preferred)? ?name\b|e-?mail|phone|mobile|^address|street|resume|\bcv\b|cover letter|password/i;
+    for (const el of document.querySelectorAll('input:not([type=hidden]):not([type=file]):not([type=password]):not([type=submit]):not([type=button]), textarea, select')) {
+      if ((el.type === 'radio' || el.type === 'checkbox') && !el.checked) continue;
+      if (el.type !== 'radio' && el.type !== 'checkbox' && el.offsetParent === null) continue;
+      const q = qOf(el); if (!q || q.length > 300 || skip.test(q)) continue;
+      let a = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '') : (el.type === 'radio' || el.type === 'checkbox') ? clean(((el.closest('label') || {}).innerText) || (el.id && (document.querySelector(`label[for="${CSS.escape(el.id)}"]`) || {}).innerText) || el.value) : String(el.value || '');
+      a = clean(a); if (!a || /^(select|choose|please select)/i.test(a) || a.length > 600) continue;
+      const k = q + '|' + a; if (seen.has(k)) continue; seen.add(k);
+      if (q.toLowerCase() === a.toLowerCase()) continue;
+      out.push({ q: q.slice(0, 200), a: a.slice(0, 600) });
+    }
+    return out.slice(0, 40);
+  },
+  "fa788ab9716de": (w) => {
             const t = (document.body?.innerText || '').toLowerCase();
-            // Workable and others also say "Your application has been submitted", "was sent",
-            // "Thank you for your application" or "Application sent".
-            const success = /application (received|submitted|sent)|application (has been|was) (received|submitted|sent)|your application is in\b|thank you for (applying|your application)|thanks for (applying|your application)|successfully applied|successfully submitted|we('| ha)ve received your|application complete/.test(t);
-            const validationError = /please select|please (fill|complete)|this field is required|is required\b|please provide|please enter/.test(t);
+            // Wording comes from the site recipes (ats_recipes.js): "application submitted",
+            // "thank you for applying", "this field is required" and so on.
+            const success = new RegExp(w.success).test(t);
+            const validationError = new RegExp(w.validation).test(t);
             // Recruitee shows only a spinner (no text) while sending: a busy, disabled or blank submit button is still submitting.
             const submitting = !!Array.from(document.querySelectorAll('button')).find(b => /submitting/i.test(b.innerText || ''))
               || !!Array.from(document.querySelectorAll('button[type="submit"], [aria-busy="true"]')).find(b => b.offsetParent && (b.getAttribute('aria-busy') === 'true' || b.disabled || !(b.innerText || '').trim()));
+            // The form gone only counts when the page has real text and no error on it: an error
+            // page, a blank page or a redirect also make the form disappear.
+            const errorPage = new RegExp(w.error).test(t);
             const formGone = !document.querySelector('input[type="email"], input[name*="email" i]')
-              && !Array.from(document.querySelectorAll('button')).some(b => /submit application|submitting/i.test(b.innerText || ''));
-            const turnstile = /verify you are human/i.test(t);
+              && !Array.from(document.querySelectorAll('button')).some(b => /submit application|submitting/i.test(b.innerText || ''))
+              && !errorPage && t.trim().length > 40;
+            const turnstile = new RegExp(w.human, 'i').test(t);
             // Greenhouse: "A verification code was sent to ... enter the 8-character code".
-            const emailCode = /verification code (was|has been) sent|enter the \d+-character code|security code/i.test(t);
-            return { success, validationError, submitting, formGone, turnstile, emailCode };
+            const emailCode = new RegExp(w.emailCode, 'i').test(t);
+            return { success: success && !errorPage, validationError, submitting, formGone, turnstile, emailCode, errorPage };
           },
   "f8cc200e5ff13": () => /verify you are human/i.test(document.body?.innerText || '') || !!document.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [name="cf-turnstile-response"]'),
   "f1a2da66b20f6": () => {
@@ -280,16 +334,19 @@ module.exports = {
         wrong: /(invalid|incorrect|wrong|expired).{0,30}code|code.{0,30}(invalid|incorrect|expired|didn.t match)/.test(t),
       };
     },
-  "f98b62e23b18f": el => {
+  "f9818b6ef746e": el => {
         const byId = id => { const e = id && document.getElementById(id); return e ? (e.innerText || '').trim() : ''; };
         const lab = (el.id && document.querySelector(`label[for="${el.id}"]`)) || el.closest('label');
         const alb = el.getAttribute('aria-labelledby') || '';
-        const wrap = el.closest('[class*="field"],[class*="Field"],[class*="question"],[class*="select"]');
-        const wl = wrap && wrap.parentElement && wrap.parentElement.querySelector('label, legend');
+        // Ashby: the question's label and its description sit inside the field entry.
+        const wrap = el.closest('[class*="fieldEntry"],[class*="field"],[class*="Field"],[class*="question"],[class*="select"]');
+        const wl = (wrap && /fieldEntry/.test(wrap.className) && wrap.querySelector('label, legend')) || (wrap && wrap.parentElement && wrap.parentElement.querySelector('label, legend'));
+        const desc = wrap && wrap.querySelector('[class*="description"]');
         const question = (lab?.innerText || (alb ? byId(alb.split(' ')[0]) : '') || el.getAttribute('aria-label') || wl?.innerText || '').trim();
         const control = el.closest('[class*="control"]') || el.parentElement;
         const chosen = control && control.querySelector('[class*="single-value"],[class*="singleValue"],[class*="multi-value"],[class*="multiValue"]');
-        return { question, has: !!(chosen && chosen.textContent.trim()) };
+        return { question, desc: ((desc && desc.innerText) || '').trim().slice(0, 200), placeholder: el.getAttribute('placeholder') || '', fieldPath: (wrap && wrap.getAttribute('data-field-path')) || '',
+          has: !!(chosen && chosen.textContent.trim()) || !!(el.value && el.value.trim() && el.getAttribute('aria-expanded') === 'false' && el.getAttribute('aria-autocomplete')) };
       },
   "f4d284423858f": el => {
         const id = el.getAttribute('aria-controls');

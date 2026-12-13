@@ -458,10 +458,43 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
     const SIZE = 9.2;
     const GAP = 1.9;
 
+    // Wide letter spacing like the template, still read correctly by ATS: letter spacing in real
+    // text makes many PDF readers (pdfminer, used by a lot of ATS) see "R E L E V A N T". So the
+    // spaced letters are drawn as shapes, and the plain words sit underneath as transparent text.
+    const spaced = (str, x, y, { width, align = 'left', font, size, spacing, color = INK }) => {
+      doc.font(font).fontSize(size);
+      const fk = doc._font && doc._font.font;
+      const chars = [...str];
+      const adv = chars.map((c) => doc.widthOfString(c));
+      const natural = adv.reduce((a, b) => a + b, 0);
+      const cs = chars.length > 1 ? Math.max(0, Math.min(spacing, (width - natural) / (chars.length - 1))) : 0;
+      const total = natural + cs * Math.max(0, chars.length - 1);
+      const x0 = align === 'center' ? x + (width - total) / 2 : x;
+      if (!fk || typeof fk.layout !== 'function' || !fk.unitsPerEm) {
+        doc.fillColor(color).text(str, x, y, { width, align, characterSpacing: cs });
+        return { x: x0, w: total };
+      }
+      const scale = size / fk.unitsPerEm;
+      const base = y + (doc._font.ascender / 1000) * size;
+      let cx = x0;
+      chars.forEach((c, i) => {
+        const g = c.trim() ? fk.layout(c).glyphs[0] : null;
+        if (g && g.path && g.path.commands && g.path.commands.length) {
+          doc.save(); doc.translate(cx, base); doc.scale(scale, -scale); doc.path(g.path.toSVG()).fill(color); doc.restore();
+        }
+        cx += adv[i] + cs;
+      });
+      doc.save(); doc.fillOpacity(0); doc.fillColor(color).text(str, x0, y, { lineBreak: false }); doc.restore();
+      doc.x = L; doc.y = y + doc.currentLineHeight(true);
+      return { x: x0, w: total };
+    };
+    // A round bullet drawn as a shape: the bullet character comes out as "?" in some ATS readers.
+    const dot = (cx, cy, r = 1.35, color = INK) => doc.save().circle(cx, cy, r).fill(color).restore();
+
     const sectionHeading = (label) => {
       ensureSpace(48);
       doc.moveDown(0.85);
-      doc.font(F.head).fontSize(12).fillColor(INK).text(String(label).toUpperCase(), L, doc.y, { width: W, characterSpacing: 1.55 });
+      spaced(String(label).toUpperCase(), L, doc.y, { width: W, font: F.head, size: 12, spacing: 3.6 });
       doc.moveDown(0.3);
     };
 
@@ -480,7 +513,8 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
       doc.font(F.sans).fontSize(SIZE);
       ensureSpace(doc.heightOfString(segs.map((s) => s.t).join(''), { width: textW, lineGap: GAP }) + 2);
       const y = doc.y;
-      doc.font(F.sans).fontSize(SIZE).fillColor(INK).text('•', L + 4, y, { width: 10, lineBreak: false });
+      doc.font(F.sans).fontSize(SIZE);
+      dot(L + 6, y + SIZE * 0.62);
       segs.forEach((s, i) => {
         const o = { continued: i < segs.length - 1, lineGap: GAP };
         doc.font(s.f || F.sans).fontSize(SIZE).fillColor(s.f === F.sansBold ? INK : SOFT);
@@ -503,16 +537,25 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
       doc.font(F.name).fontSize(25);
       const nameY = doc.y;
       const nameH = doc.currentLineHeight();
-      const tw = Math.min(W, doc.widthOfString(shown, { characterSpacing: 3.2 }));
+      const n = [...shown].length;
+      const nat = doc.widthOfString(shown);
+      const tw = Math.min(W, nat + Math.max(0, Math.min(8, (W - nat) / Math.max(1, n - 1))) * Math.max(0, n - 1));
       const bandW = Math.min(W, tw + 90);
       // The marker band sits behind the lower half of the letters.
       doc.save().rect(L + (W - bandW) / 2, nameY + nameH * 0.4, bandW, nameH * 0.34).fill(BAND).restore();
-      doc.font(F.name).fontSize(25).fillColor(INK).text(shown, L, nameY, { width: W, align: 'center', characterSpacing: 3.2 });
+      spaced(shown, L, nameY, { width: W, align: 'center', font: F.name, size: 25, spacing: 8 });
       doc.moveDown(0.25);
     }
     const tags = taglineParts(cv);
     if (tags.length) {
-      doc.font(F.sans).fontSize(8.8).fillColor(SOFT).text('•  ' + tags.join(' | ') + '  •', L, doc.y, { width: W, align: 'center', characterSpacing: 0.6 });
+      const line = tags.join(' | ');
+      doc.font(F.sans).fontSize(8.8).fillColor(SOFT);
+      const ty = doc.y, lw = Math.min(W - 24, doc.widthOfString(line, { characterSpacing: 0.6 }));
+      doc.text(line, L, ty, { width: W, align: 'center', characterSpacing: 0.6 });
+      if (doc.y - ty < doc.currentLineHeight(true) * 1.5) {
+        const cy = ty + 8.8 * 0.6;
+        dot(L + (W - lw) / 2 - 9, cy, 1.2, SOFT); dot(L + (W + lw) / 2 + 9, cy, 1.2, SOFT);
+      }
       doc.moveDown(0.3);
     }
     if (cv.contact) {
@@ -603,8 +646,12 @@ function writeStructuredPDF(cv, outputPath, options = {}) {
         } else {
           ensureSpace(30 + firstBulletH);
         }
-        const line = [job.title.trim(), String(job.company || '').trim(), String(job.dates || '').trim()].filter(Boolean).join(' | ');
+        // "Title - Company | Dates", then the role's own one-line summary in italics if the CV has one.
+        const head = [job.title.trim(), String(job.company || '').trim()].filter(Boolean).join(' - ');
+        const line = [head, String(job.dates || '').trim()].filter(Boolean).join(' | ');
         doc.font(F.sansBold).fontSize(10).fillColor(INK).text(line, L, doc.y, { width: W });
+        const sum = String(job.summary || '').trim();
+        if (sum) { doc.moveDown(0.1); doc.font(F.sansItal).fontSize(SIZE).fillColor(SOFT).text(sum, L, doc.y, { width: W, lineGap: GAP }); }
         doc.moveDown(0.25);
         for (const b of (job.bullets || [])) if (String(b).trim()) bullet(String(b).trim());
       });

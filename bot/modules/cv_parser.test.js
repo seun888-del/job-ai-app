@@ -29,4 +29,12 @@ for (const head of ['K E Y S K I L L S', 'K E Y  S K I L L S']) {
   console.log(good ? 'ok  ' : 'FAIL', 'letter-spaced heading', JSON.stringify(head), JSON.stringify(p.skills), p.experience[0].bullets);
   if (!good) fail++;
 }
+// "Title - Company | Mon YYYY - Present" and "Title, Company" with the dates on the next line.
+{
+  const p = parseCV(cv('Warehouse Operative - Amazon | Mar 2022 - Present\n• Picked 300 orders a shift.\nStock Assistant, Tesco\nJan 2020 - Feb 2022\n• Rotated stock every week.'));
+  const got = JSON.stringify(p.experience.map((e) => [e.title, e.company, e.dates, e.bullets.length]));
+  const good = got === JSON.stringify([['Warehouse Operative', 'Amazon', 'Mar 2022 - Present', 1], ['Stock Assistant', 'Tesco', 'Jan 2020 - Feb 2022', 1]]);
+  console.log(good ? 'ok  ' : 'FAIL', 'dash company before pipe dates, stacked dates', got);
+  if (!good) fail++;
+}
 process.exit(fail ? 1 : 0);

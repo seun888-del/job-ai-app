@@ -29,7 +29,10 @@ function claimsMissing(letter, missing) {
     .filter((k) => new RegExp('(^|[^a-z0-9])' + k.toLowerCase().replace(/[.*+?^${}()[\]\\]/g, '\\$&') + '($|[^a-z0-9])').test(low));
 }
 
-async function generateCoverLetter(jobTitle, company, jobDescription, cvText, missing = []) {
+// opts.transferable: a different kind of job from the candidate's own (an extra job type they
+// chose). The letter leads with transferable skills the CV shows and never implies they have
+// done this job before.
+async function generateCoverLetter(jobTitle, company, jobDescription, cvText, missing = [], opts = {}) {
   if (!await llmAvailable()) return null;
 
   const { firstName, lastName, yearsExperience, availability, experienceLevel } = cfg.APPLICANT;
@@ -55,7 +58,9 @@ ${jdExcerpt}
 
 CANDIDATE CV:
 ${cvExcerpt}
-
+${opts.transferable ? `
+CAREER MOVE: this role is a different kind of job from the candidate's own. Keep the opening as set out below, with their real current or most recent role. In the evidence paragraph, pick the transferable skills the CV actually shows that this job needs (for example targets, client relationships, negotiation, organising, communication) and give real examples from the CV. Never say or imply the candidate has worked as a ${jobTitle} or done this job before.
+` : ''}
 ─────────────────────────────────────────────
 SILENT PRE-WORK (do not output):
 1. What are the 2–3 most important requirements in the JD?

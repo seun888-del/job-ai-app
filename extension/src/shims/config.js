@@ -2,6 +2,7 @@
 // user's details from here; the dashboard fills it from storage before each run (load()).
 // Shared with the desktop app: the "Only move for more money" rules.
 const moveMode = require('../../../bot/modules/move_mode');
+const jobTypes = require('../../../bot/modules/job_types');
 
 const cfg = {
   // Paths live in the in-browser file system (shims/fs.js).
@@ -71,7 +72,10 @@ const cfg = {
     cfg.TRAC_DETAILS = trac || {};
     cfg.FEDERAL = (settings && settings.federal) || {};
     cfg.TRAC_SECTORS = Array.isArray(trac.sectors) ? trac.sectors : [];
-    cfg.JOB_SEARCHES = Array.isArray(profile.searchTerms) ? profile.searchTerms : [];
+    // The main job titles plus every extra job type's (bot/modules/job_types.js).
+    cfg.PRIMARY_SEARCHES = Array.isArray(profile.searchTerms) ? profile.searchTerms : [];
+    cfg.JOB_TYPES = jobTypes.typesOf(profile);
+    cfg.JOB_SEARCHES = jobTypes.allTitles({ searchTerms: cfg.PRIMARY_SEARCHES, jobTypes: cfg.JOB_TYPES });
     cfg.TITLE_BLOCKLIST = (profile.excludeKeywords || []).map((k) => String(k).toLowerCase());
     cfg.COMPANY_BLOCKLIST = (profile.blockedCompanies || []).map((k) => String(k).toLowerCase());
     cfg.WORK_TYPE_PRIORITY = Array.isArray(profile.workTypePriority) && profile.workTypePriority.length ? profile.workTypePriority : ['remote', 'hybrid', 'onsite'];

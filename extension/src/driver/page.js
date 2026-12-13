@@ -23,6 +23,8 @@ function fileSpec(f) {
 }
 
 export class Page {
+  // Set from the user's settings: use real (debugger) clicks for Submit.
+  static realClicks = false;
   constructor(tabId, windowId) {
     this.tabId = tabId;
     this.windowId = windowId;
@@ -143,9 +145,10 @@ export class Page {
   async _act(sel, idx, action, arg, scope) {
     const call = () => chrome.scripting.executeScript({
       target: { tabId: this.tabId },
-      func: (s, i, a, x, sc) => {
+      // Async: typing and clicking now take human time inside the page; Chrome waits for it.
+      func: async (s, i, a, x, sc) => {
         if (!globalThis.__jobai) return { __noHelper: true };
-        try { return { v: globalThis.__jobai.act(s, i, a, x, sc) }; } catch (e) { return { err: String((e && e.message) || e) }; }
+        try { return { v: await globalThis.__jobai.act(s, i, a, x, sc) }; } catch (e) { return { err: String((e && e.message) || e) }; }
       },
       args: [sel, idx, action, arg === undefined ? null : arg, scope || null],
     });
@@ -224,6 +227,20 @@ export class Page {
   }
 }
 
+// Top-level comma split that ignores commas inside quotes, brackets and brackets.
+function splitSel(sel) {
+  const parts = []; let depth = 0, quote = '', cur = '', esc = false;
+  for (const ch of String(sel)) {
+    if (quote) { cur += ch; if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === quote) quote = ''; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(' || ch === '[') depth++;
+    if (ch === ')' || ch === ']') depth--;
+    if (ch === ',' && depth === 0) { parts.push(cur.trim()); cur = ''; continue; }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
 class Locator {
   constructor(page, sel, idx, scope) { this.page = page; this.sel = sel; this.idx = idx; this.scope = scope; }
   _a(action, arg) { return this.page._act(this.sel, this.idx, action, arg, this.scope); }
@@ -231,7 +248,17 @@ class Locator {
   last() { return new Locator(this.page, this.sel, -1, this.scope); }
   nth(i) { return new Locator(this.page, this.sel, i, this.scope); }
   locator(sub) { return new Locator(this.page, sub, 0, { sel: this.sel, idx: this.idx, scope: this.scope }); }
-  filter() { return this; }
+  // Playwright's filter({ hasText, visible }): the helper narrows each CSS part by text and
+  // visibility. It used to do nothing, so "the Cancel button" was simply the first button.
+  filter(o = {}) {
+    let mods = '';
+    if (o.visible) mods += ':visible';
+    if (o.hasText instanceof RegExp) mods += `:text-re(${JSON.stringify(o.hasText.source + '|' + o.hasText.flags)})`;
+    else if (o.hasText != null) mods += `:has-text(${JSON.stringify(String(o.hasText))})`;
+    if (!mods) return this;
+    const sel = splitSel(this.sel).map((p) => (p.startsWith('@') ? p : p + mods)).join(', ');
+    return new Locator(this.page, sel, this.idx, this.scope);
+  }
   count() { return this.page._act(this.sel, 0, 'count', null, this.scope); }
   async all() { const n = await this.count(); return Array.from({ length: n }, (_, i) => this.nth(i)); }
   async waitFor({ state = 'visible', timeout } = {}) {
@@ -244,6 +271,34 @@ class Locator {
     throw new Error('Timeout waiting for ' + this.sel);
   }
   click() { return this._a('click'); }
+  // "More reliable sending" setting: a real mouse click through Chrome's debugger (the site sees
+  // a genuine click). Attached for about a second, then released. Falls back to a normal click.
+  async trustedClick() {
+    if (!Page.realClicks || !chrome.debugger || this.scope) return this.click();
+    const has = await chrome.permissions.contains({ permissions: ['debugger'] }).catch(() => false);
+    if (!has) return this.click();
+    await this._a('scroll'); await sleep(350 + Math.random() * 500);
+    // Wait for the page to stop scrolling (smooth scroll, sticky headers) before aiming.
+    let b = await this._a('box').catch(() => null);
+    for (let i = 0; i < 8 && b; i++) { await sleep(150); const n = await this._a('box').catch(() => null); if (n && Math.abs(n.y - b.y) < 1 && Math.abs(n.x - b.x) < 1) { b = n; break; } b = n; }
+    if (!b || b.width <= 0 || b.height <= 0) return this.click();
+    const x = Math.round(b.x + b.width * (0.35 + Math.random() * 0.3)), y = Math.round(b.y + b.height * (0.35 + Math.random() * 0.3));
+    // The click must land on the button itself (on screen, nothing over it), or use a normal click.
+    if (!(await this._a('hit', { x, y }).catch(() => false))) return this.click();
+    const target = { tabId: this.page.tabId }; let attached = false;
+    try {
+      await chrome.debugger.attach(target, '1.3'); attached = true;
+      const send = (type, extra = {}) => chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', { type, x, y, ...extra });
+      await send('mouseMoved'); await sleep(60 + Math.random() * 80);
+      await send('mousePressed', { button: 'left', clickCount: 1 }); await sleep(45 + Math.random() * 65);
+      await send('mouseReleased', { button: 'left', clickCount: 1 });
+      return true;
+    } catch (_) {
+      return attached ? true : this.click();
+    } finally {
+      if (attached) await chrome.debugger.detach(target).catch(() => {});
+    }
+  }
   dblclick() { return this._a('click'); }
   hover() { return this._a('scroll'); }
   tap() { return this._a('click'); }

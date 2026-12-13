@@ -78,10 +78,11 @@ function bytesB64(bytes) { let bin = ''; for (let i = 0; i < bytes.length; i += 
 const lines76 = (b64) => b64.replace(/.{76}/g, '$&\r\n');
 const hdr = (s) => /[^\x20-\x7e]/.test(s) ? `=?UTF-8?B?${utf8b64(s)}?=` : s;
 
-export function buildMime({ from, fromName, to, subject, text, attachments = [] }) {
+export function buildMime({ from, fromName, to, subject, text, attachments = [], messageId = '', inReplyTo = '' }) {
   const boundary = 'jobai_' + Math.random().toString(36).slice(2);
   const parts = [
     `From: ${fromName ? `${hdr(fromName)} <${from}>` : from}`, `To: ${to}`, `Subject: ${hdr(subject)}`, 'MIME-Version: 1.0',
+    ...(messageId ? [`Message-ID: ${messageId}`] : []), ...(inReplyTo ? [`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`] : []),
     `Content-Type: multipart/mixed; boundary="${boundary}"`, '',
     `--${boundary}`, 'Content-Type: text/plain; charset="UTF-8"', 'Content-Transfer-Encoding: base64', '', lines76(utf8b64(text)),
   ];
@@ -98,8 +99,8 @@ export async function sendGmail(opts) {
   const { token, email } = await accessToken();
   const raw = utf8b64(buildMime({ ...opts, from: email })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const r = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', { method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ raw }) });
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ raw, ...(opts.threadId ? { threadId: opts.threadId } : {}) }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`Gmail did not send it (${(j.error && j.error.message) || r.status})`);
-  return { id: j.id, from: email };
+  return { id: j.id, threadId: j.threadId, from: email };
 }

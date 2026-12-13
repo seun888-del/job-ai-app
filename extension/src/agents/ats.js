@@ -11,11 +11,23 @@ import { Page } from '../driver/page.js';
 import { SiteAgent, openMinimised, showWindow } from './base.js';
 
 const atsFiller = require('../../../bot/modules/ats_filler');
+const recipes = require('../../../bot/modules/ats_recipes');
 const httpSubmit = require('../../../bot/modules/ats_http_submit');
 const questionAi = require('../../../bot/modules/question_ai');
 const llm = require('../shims/llm.js');
 const titleMatch = require('../../../bot/modules/title_match');
+const jobTypes = require('../../../bot/modules/job_types');
+
+// The user's answers to employer questions, from the Dashboard's "answer once" card.
+async function myAnswers() { return Object.values((await store.get('myAnswers')) || {}); }
+// Employer questions a job stopped on (text only, at most 8). Address and phone are profile
+// details, fixed on Personal Details, so they aren't asked as questions.
+function openQuestions(qs) {
+  return (qs || []).map((q) => String((q && (q.body || q.title || q.label)) || q || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
+    .filter((t) => t && t.length < 400 && !/^Your (home address and postcode|phone number)$/.test(t)).slice(0, 8);
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const same = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 const BACKEND = 'https://api.tryjobai.com';
 
 const stripHtml = (s) => String(s || '')
@@ -35,7 +47,8 @@ async function getJson(url, opts = {}) {
 // press Start (see askExtraSites in dashboard.js). Breezy is covered by the built-in permissions.
 export const MANATAL_ORIGINS = ['https://www.careers-page.com/*'];
 export async function feedJobs(country) {
-  const terms = (cfg.JOB_SEARCHES || []).slice(0, 15).map((t) => String(t).trim()).filter(Boolean).join(',');
+  // A job type added in the last 30 minutes goes first, so its jobs come back straight away.
+  const terms = jobTypes.feedTitles({ searchTerms: cfg.PRIMARY_SEARCHES || cfg.JOB_SEARCHES || [], jobTypes: cfg.JOB_TYPES || [] }).join(',');
   const sites = ['breezy'];
   if (await chrome.permissions.contains({ origins: MANATAL_ORIGINS }).catch(() => false)) sites.push('manatal');
   // Needs visa sponsorship: jobs at employers on the UK sponsor register come first.
@@ -43,8 +56,28 @@ export async function feedJobs(country) {
   const data = await getJson(url, { headers: llm.headers() });
   return (data.jobs || [])
     .filter((j) => j && (j.auto_apply || j.assist) && j.apply_url)
-    .map((j) => ({ jobId: 'gh_' + String(j.id || '').split(':').pop(), title: j.title, company: j.company, url: j.apply_url, description: j.description || '', ats: j.source || 'greenhouse', licensedSponsor: j.licensed_sponsor === true }))
+    .map((j) => ({ jobId: 'gh_' + String(j.id || '').split(':').pop(), title: j.title, company: j.company, url: j.apply_url, description: j.description || '', ats: j.source || 'greenhouse', licensedSponsor: j.licensed_sponsor === true, location: j.location_text || '' }))
     .filter((j) => j.jobId !== 'gh_');
+}
+
+// Site recipes (buttons, wording, which sites are on) from our server, so a site that changes
+// its form is fixed without a new release. Kept for an hour; the last good copy is used when
+// the server can't be reached, and the built-in copy when there has never been one.
+const RECIPE_TTL = 3600e3;
+export async function loadRecipes() {
+  const saved = (await store.get('atsRecipes').catch(() => null)) || null;
+  if (saved && saved.data && Date.now() - (saved.at || 0) < RECIPE_TTL) { recipes.set(saved.data); return recipes.version(); }
+  try {
+    // Short wait: if our server is slow the agent carries on with the saved copy, not a stall.
+    const r = await fetch(`${BACKEND}/v1/ats-recipes`, { headers: llm.headers(), signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    recipes.set(data);
+    await store.set('atsRecipes', { at: Date.now(), data }).catch(() => {});
+  } catch (_) {
+    recipes.set(saved && saved.data ? saved.data : null);
+  }
+  return recipes.version();
 }
 
 // Tell the backend how a send went, so employers whose form always stops for a human
@@ -52,6 +85,28 @@ export async function feedJobs(country) {
 function reportOutcome(url, outcome) {
   if (!url || !outcome) return;
   fetch(`${BACKEND}/v1/jobs/outcome`, { method: 'POST', headers: { ...llm.headers(), 'Content-Type': 'application/json' }, body: JSON.stringify({ url, outcome }), signal: AbortSignal.timeout(10000) }).catch(() => {});
+}
+
+// Greenhouse emailed code, caught by the user's Gmail filter (forwarded to their private
+// Job-AI address). Waits up to 2 minutes for a code that arrived after `since`, preferring
+// one for this employer. null if Gmail codes aren't set up or nothing came.
+export async function waitForGhCode(since, company, ms = 120000) {
+  const s = (await store.get('settings')) || {};
+  if (!s.ghCodes) return null;
+  const want = String(company || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    try {
+      const r = await fetch(`${BACKEND}/v1/gh-codes/latest?since=${since}`, { headers: llm.headers(), signal: AbortSignal.timeout(10000) }).then((x) => x.json());
+      const c = r && r.code;
+      if (c && c.value) {
+        const co = String(c.company || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        if (!co || !want || co.includes(want) || want.includes(co)) return c.value;
+      }
+    } catch (_) {}
+    await sleep(4000);
+  }
+  return null;
 }
 
 // Ashby's board API lists every job with its text; one call per company per run.
@@ -84,10 +139,11 @@ export async function fetchJD(job) {
     } catch (_) { ashbyBoards.delete(ab[1]); }
   }
   // Pinpoint: the page starts with settings, not the advert. Its open postings.json has the advert.
-  const pp = url.match(/https:\/\/([a-z0-9-]+)\.pinpointhq\.com\/(?:[a-z-]+\/)?postings\/([0-9a-f-]{36})/i);
+  // Also on an employer's own address (careers.elemis.com/en/postings/<id>), same postings.json.
+  const pp = url.match(/^(https:\/\/[a-z0-9.-]+)\/(?:[a-z-]+\/)?postings\/([0-9a-f-]{36})/i);
   if (pp) {
     try {
-      if (!pinpointBoards.has(pp[1])) pinpointBoards.set(pp[1], getJson(`https://${pp[1]}.pinpointhq.com/postings.json`));
+      if (!pinpointBoards.has(pp[1])) pinpointBoards.set(pp[1], getJson(`${pp[1]}/postings.json`));
       const p = (((await pinpointBoards.get(pp[1])) || {}).data || []).find((x) => x.id === pp[2] || String(x.url || '').includes(pp[2]));
       if (p) {
         const t = stripHtml([p.description, p.key_responsibilities, p.skills_knowledge_expertise, p.benefits].filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
@@ -95,11 +151,96 @@ export async function fetchJD(job) {
       }
     } catch (_) { pinpointBoards.delete(pp[1]); }
   }
+  // Recruitee, also on an employer's own address (careers.acturis.com/o/<slug>): the page is
+  // mostly styling, so a plain read got no advert. Its open offers API has the full text.
+  const rc = url.match(/^(https:\/\/[a-z0-9.-]+)\/o\/([^/?#]+)/i);
+  if (rc) {
+    try {
+      const d = await getJson(`${rc[1]}/api/offers/${rc[2]}`);
+      const o = (d && d.offer) || {};
+      const t = stripHtml([o.description, o.requirements].filter(Boolean).join(' ')).replace(/\s+/g, ' ').trim();
+      if (t.split(' ').length >= 60) return t.slice(0, 8000);
+    } catch (_) {}
+  }
   try {
     const r = await fetch(job.url, { signal: AbortSignal.timeout(20000) });
     if (r.ok) { const t = stripHtml(await r.text()).slice(0, 8000); if (t.split(/\s+/).length >= 60) return t; }
   } catch (_) {}
   return job.description || '';
+}
+
+// Before any CV tailoring: read the form's questions from the site's open data (Greenhouse
+// ?questions=true, Ashby's posting API, Workable's form JSON). A job that requires a video or a
+// file we don't have is skipped here, not after 4 AI calls. Questions the user's saved answers
+// or the yes/no rules settle are handed to the form filler. Nothing else is decided here: a
+// question this can't answer is left to the filler, which has many more rules (salary, notice,
+// LinkedIn...), so no job is skipped for it. No AI calls. Any problem = no pre-check (null).
+// Gap between two forms on the same hiring site (ms, min/max), like a person moving to the next job.
+const ATS_GAP = { greenhouse: [45000, 90000], ashby: [45000, 90000], workable: [45000, 75000], lever: [45000, 75000], smartrecruiters: [900000, 1100000] };
+const lastSentAt = new Map();
+
+export async function preflightFormQuestions(job, savedAnswers) {
+  const url = String(job.url || '');
+  const qs = [];
+  const media = (label) => ({ ok: false, reason: 'needs_media', questions: [String(label || 'a file upload')] });
+  const gh = url.match(/greenhouse[^/]*\/([^/]+)\/jobs\/(\d+)/i);
+  const ab = url.match(/jobs\.ashbyhq\.com\/([^/]+)\/([0-9a-f-]{36})/i);
+  const wk = url.match(/apply\.workable\.com\/([^/]+)\/j\/([A-Z0-9]+)/i);
+  try {
+    if (gh) {
+      const d = await getJson(`https://boards-api.greenhouse.io/v1/boards/${gh[1]}/jobs/${gh[2]}?questions=true`);
+      for (const q of (d.questions || [])) {
+        if (!q.required) continue;
+        const field = (q.fields || [])[0] || {};
+        if (/^(first_name|last_name|email|phone|resume|resume_text|cover_letter|cover_letter_text)$/i.test(field.name || '')) continue;
+        if (field.type === 'input_file' && !(q.fields || []).some((f) => f.type !== 'input_file')) return media(q.label);
+        qs.push({ body: q.label, kind: /multi_value/.test(field.type || '') ? 'choice' : 'string', options: (field.values || []).map((v) => ({ text: String(v.label || '').trim() })).filter((o) => o.text) });
+      }
+    } else if (ab) {
+      if (!ashbyBoards.has(ab[1])) ashbyBoards.set(ab[1], getJson(`https://api.ashbyhq.com/posting-api/job-board/${ab[1]}`));
+      const p = (((await ashbyBoards.get(ab[1])) || {}).jobs || []).find((x) => x.id === ab[2]);
+      for (const cf of ((p && p.customFields) || [])) {
+        if (!cf.isRequired) continue;
+        if (/file/i.test(cf.fieldType || '')) return media(cf.title);
+        const opts = (cf.selectableValues || []).map((v) => ({ text: String(v.label || v.value || '').trim() })).filter((o) => o.text);
+        qs.push({ body: cf.title, kind: /boolean/i.test(cf.fieldType || '') ? 'boolean' : opts.length ? 'choice' : 'string', options: opts });
+      }
+    } else if (wk) {
+      const sections = await getJson(`https://apply.workable.com/api/v1/jobs/${wk[2]}/form`);
+      for (const sec of (Array.isArray(sections) ? sections : [])) {
+        for (const f of (sec.fields || [])) {
+          if (!f.required || f.omit || f.onlyTrueAllowed || f.type === 'group') continue;
+          if (/^(firstname|lastname|email|phone|address|resume|cover_letter|summary|headline|privacy_policy)$/i.test(f.id || '')) continue;
+          if (f.type === 'file') return media(f.label || f.id);
+          const opts = (f.options || []).map((o) => ({ text: String(o.value || '').trim() })).filter((o) => o.text);
+          qs.push({ body: String(f.label || '').replace(/\s+/g, ' ').trim(), kind: f.type === 'boolean' ? 'boolean' : opts.length ? 'choice' : 'string', options: opts });
+        }
+      }
+    } else return null;
+  } catch (_) { return null; }
+  if (qs.some((q) => /\bvideo\b/i.test(q.body) && /record|upload|submit|link/i.test(q.body))) return media(qs.find((q) => /\bvideo\b/i.test(q.body)).body);
+  const prefilled = {};
+  for (const q of qs) {
+    const saved = questionAi.savedAnswerFor(q, savedAnswers || []);
+    if (saved === true || saved === false) prefilled[q.body] = saved ? 'Yes' : 'No';
+    else if (saved != null) prefilled[q.body] = saved;
+  }
+  return { ok: true, questions: qs.length, prefilled };
+}
+
+// Employer sites outside the built-in list: Chrome asks the user once per site (optional host
+// permission). The agent never stops for it: such jobs wait as 'needs_site' and the Dashboard
+// shows one "Allow" button for all of them.
+export function siteOrigins(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    const n = /\.(co|org|ac|gov|com|net|ltd|plc)\.(uk|au|nz|za|in)$/.test(h) ? 3 : 2;
+    const base = h.split('.').slice(-n).join('.');
+    return [`https://${base}/*`, `https://*.${base}/*`];
+  } catch (_) { return []; }
+}
+export async function siteAllowed(url) {
+  try { return await chrome.permissions.contains({ origins: [new URL(url).origin + '/*'] }); } catch (_) { return false; }
 }
 
 // A bot check or CAPTCHA page instead of the form. The agent never tries to get past these.
@@ -121,7 +262,8 @@ function applicantFor() {
 
 async function formState(page) {
   return page.evaluate(() => ({
-    filled: Array.from(document.querySelectorAll('input[type=text],input[type=email],input[type=tel],input:not([type]),textarea'))
+    // Also inside open shadow roots (SmartRecruiters' form is built from web components).
+    filled: ((sel) => { const out = [...document.querySelectorAll(sel)]; const walk = (r) => { for (const h of r.querySelectorAll('*')) if (h.shadowRoot) { out.push(...h.shadowRoot.querySelectorAll(sel)); walk(h.shadowRoot); } }; walk(document); return out; })('input[type=text],input[type=email],input[type=tel],input:not([type]),textarea')
       .filter((i) => i.offsetParent && String(i.value || '').trim()).length,
   }));
 }
@@ -135,6 +277,7 @@ export class AtsAgent extends SiteAgent {
   async search({ more = false, prepare = false } = {}) {
     if (!(cfg.JOB_SEARCHES || []).length) { this.log('Add search terms on the Setup page to find jobs.'); return; }
     // Only the user's own region (the UK/USA/Canada switch), and only titles that fit their terms.
+    await loadRecipes().catch(() => {});
     const countries = [cfg.APPLICANT.country === 'United States' ? 'US' : cfg.APPLICANT.country === 'Canada' ? 'CA' : 'GB'];
     const matchers = titleMatch.compile(cfg.JOB_SEARCHES);
     let jobs = [];
@@ -146,7 +289,22 @@ export class AtsAgent extends SiteAgent {
     // Quick results first: jobs that send straight to the employer (no form page to load, no
     // human check) are checked before the rest, so the first application goes out in minutes.
     const direct = (j) => !!(httpSubmit.httpSubmitterFor(atsFiller.detectATS(j.url)) || httpSubmit.httpSubmitterFor(j.ats));
+    // A job type the user has just added: its jobs are checked first (before the 50 are picked).
+    if ((cfg.JOB_TYPES || []).some((jt) => jobTypes.isFresh(jt))) {
+      const isNew = (j) => jobTypes.isFresh(jobTypes.typeFor(j.title, { searchTerms: cfg.PRIMARY_SEARCHES || [], jobTypes: cfg.JOB_TYPES || [] }));
+      jobs = jobs.filter(isNew).concat(jobs.filter((j) => !isNew(j)));
+    }
     jobs = prepare ? jobs.filter(direct).slice(0, 50) : jobs.filter(direct).concat(jobs.filter((j) => !direct(j))).slice(0, 50);
+    // Jobs the Recruiter agent found on the UK government job site that apply on a hiring site
+    // this agent can fill. Already title-matched there. Up to 20 a round, oldest first.
+    const handoff = (await store.get('atsHandoff').catch(() => null)) || [];
+    const left = [];
+    for (const h of handoff) if (!(await store.hasJob(h.jobId)) && Date.now() - (h.at || 0) < 30 * 864e5) left.push(h);
+    if (left.length !== handoff.length) await store.set('atsHandoff', left);
+    if (!prepare && left.length) {
+      const ids = new Set(jobs.map((j) => j.jobId));
+      jobs = jobs.concat(left.filter((h) => !ids.has(h.jobId)).slice(0, 20).map(({ at, ...h }) => h));
+    }
     if (!more && !prepare) this.log(`${found} company-site job(s) in the feed, ${jobs.length} match your job titles.`);
     let fresh = 0;
     for (const job of jobs) if (!(await store.hasJob(job.jobId))) fresh++;
@@ -159,21 +317,33 @@ export class AtsAgent extends SiteAgent {
       if (await store.hasJob(job.jobId)) continue;
       checked++;
       const ats = atsFiller.detectATS(job.url);
-      if (atsFiller.ACCOUNT_REQUIRED_ATS.has(ats)) { skip('need a site account'); continue; }
-      // SmartRecruiters shows a puzzle after a few automated visits: leave it out.
-      if (ats === 'smartrecruiters') { skip('site blocks automated forms'); continue; }
+      // Sites that need an account, or that we've switched off from the server (SmartRecruiters
+      // shows a puzzle after a few automated visits), are left out.
+      const off = recipes.offReason(ats);
+      if (off) { skip(off); continue; }
       // A required video or file upload can never go out unattended: skip before any CV tailoring.
       if (await httpSubmit.recruiteeNeedsMedia(job.url)) { skip('ask for a video or file'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Asks for a video or file upload' }); continue; }
       // Direct-send jobs: answer the employer's required questions now, from the user's CV, before
       // any AI is spent tailoring. One that can't be answered is skipped here instead of after
       // 4 AI calls. The answers are cached, so sending later doesn't ask the AI again.
       const httpFn = httpSubmit.httpSubmitterFor(ats) || httpSubmit.httpSubmitterFor(job.ats);
+      if (!httpFn && !(await siteAllowed(job.url))) {
+        skip('waiting for you to allow a new site');
+        await store.addJob({ ...job, source: this.source, status: 'needs_site', site: new URL(job.url).hostname, reason: 'Waiting for you to allow this employer site' });
+        continue;
+      }
+      if (!httpFn) {
+        const pre = await preflightFormQuestions(job, await myAnswers()).catch(() => null);
+        if (pre && pre.reason === 'needs_media') { skip('ask for a video or file'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Asks for a video or file upload' }); continue; }
+        if (pre && pre.prefilled && Object.keys(pre.prefilled).length) job._prefilledAnswers = pre.prefilled;
+      }
       if (httpFn) {
         const cvText = ((await store.get('cv')) || {}).text || '';
-        const pre = await httpFn({ url: job.url, dryRun: true, applicant: applicantFor(), ask: questionAi.recruiteeAsk(job, cvText) }).catch(() => null);
+        const pre = await httpFn({ url: job.url, dryRun: true, applicant: applicantFor(), ask: questionAi.recruiteeAsk(job, cvText, await myAnswers()) }).catch(() => null);
         if (pre && pre.reason === 'closed') { skip('closed'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Job closed' }); continue; }
         if (pre && pre.reason === 'needs_media') { skip('ask for a video or file'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Asks for a video or file upload' }); continue; }
-        if (pre && pre.reason === 'needs_you') { skip("ask a question your details can't answer"); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: "Asks a question your details can't answer" }); continue; }
+        // The questions are kept so the Dashboard can ask the user once and check these jobs again.
+        if (pre && pre.reason === 'needs_you') { skip("ask a question your details can't answer"); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: "Asks a question your details can't answer", questions: openQuestions(pre.questions) }); continue; }
       }
       const description = await fetchJD(job);
       await this.queueIfWanted(job, { ...job, description });
@@ -245,7 +415,7 @@ export class AtsAgent extends SiteAgent {
     try {
       const win = live.length ? (await chrome.tabs.get(live[0])).windowId : null;
       if (win) await chrome.tabs.move(page.tabId, { windowId: win, index: -1 });
-      else await openMinimised({ tabId: page.tabId });
+      else await openMinimised({ tabId: page.tabId }, 'held');
       await chrome.tabs.update(page.tabId, { autoDiscardable: false }).catch(() => {});
       page._cleanup();
       this.page = null;
@@ -263,20 +433,41 @@ export class AtsAgent extends SiteAgent {
   async apply(job) {
     const ats = atsFiller.detectATS(job.url);
     const httpFn = httpSubmit.httpSubmitterFor(ats) || httpSubmit.httpSubmitterFor(job.ats);
+    if (httpFn && ats === 'aptrack') {
+      // Recruitment agencies: at most 2 applications to the same agency a week, the same role
+      // (posted for several towns) only once, and at least 3 minutes between two of them.
+      const agency = same(job.company), role = same(job.title).replace(/\s+(in|at|near|based in)\s+.*$/, '');
+      const week = Date.now() - 7 * 864e5;
+      const sent = (await store.jobs()).filter((x) => x.jobId !== job.jobId && x.status === 'applied' && atsFiller.detectATS(x.url) === 'aptrack' && same(x.company) === agency);
+      if (sent.some((x) => same(x.title).replace(/\s+(in|at|near|based in)\s+.*$/, '') === role)) return 'Already applied to this role at this agency';
+      if (sent.filter((x) => Date.parse(x.appliedAt || x.updatedAt || 0) >= week).length >= 2) return 'Applied to this agency twice this week';
+      const since = Date.now() - (lastSentAt.get('aptrack') || 0);
+      if (since < 180000) { const w = 180000 - since + Math.random() * 120000; this.log(`Pausing ${Math.round(w / 1000)}s before the next agency application`); await store.set('pace', { at: Date.now() + w }).catch(() => {}); await sleep(w); }
+      lastSentAt.set('aptrack', Date.now());
+    }
     if (httpFn) {
-      const r = await httpFn({ url: job.url, cvPath: job.cvPath, coverLetter: job.coverLetter || '', dryRun: false, applicant: applicantFor(), ask: questionAi.recruiteeAsk(job, job.cvText) });
-      if (r.submitted) return true;
+      const given = []; const ask0 = questionAi.recruiteeAsk(job, job.cvText, await myAnswers());
+      const ask = async (q) => { const a = await ask0(q); if (a != null && a !== '' && q && q.body) given.push({ q: String(q.body).slice(0, 200), a: Array.isArray(a) ? a.join(', ') : String(a === true ? 'Yes' : a === false ? 'No' : a).slice(0, 600) }); return a; };
+      const r = await httpFn({ url: job.url, cvPath: job.cvPath, coverLetter: job.coverLetter || '', dryRun: false, applicant: applicantFor(), ask });
+      if (r.submitted) { await store.updateJob(job.jobId, { answersSent: given.slice(0, 40), proof: { at: new Date().toISOString(), site: ats, text: `${String(ats || job.ats || 'The site').replace(/^./, (c) => c.toUpperCase())} accepted the application directly${r.status ? ` (reply ${r.status})` : ''}.` } }).catch(() => {}); return true; }
       // Advert taken down since it was found.
       if (r.reason === 'closed') return 'Job closed';
       // A required question the profile can't answer: never guess, hand it over.
       if (r.reason === 'needs_media') return 'Asks for a video or file upload';
-      if (r.reason === 'needs_you') return this.park(job, 'It asked a question your details can\'t answer.', 'question');
+      if (r.reason === 'needs_you') { await store.updateJob(job.jobId, { questions: openQuestions(r.questions) }); return this.park(job, 'It asked a question your details can\'t answer.', 'question'); }
       // An employer with Pinpoint's captcha switched on: its form goes through the normal filler below.
       // A captcha switched on, or the CV storage not allowed yet (site permission): the normal filler below.
+      if (r.reason === 'unconfirmed') return { error: 'Sent, but the site showed no thank-you page. Check your email for a reply.' };
+      if (r.reason === 'needs_account') return 'Needs a site account';
       if (r.reason !== 'captcha' && r.reason !== 'cv_upload_failed') return { error: `${ats} did not accept the application (${r.reason}${r.status ? ' ' + r.status : ''})` };
     }
-    // SmartRecruiters puzzles a browser after a few automated visits, so it always waits for the user.
-    if (ats === 'smartrecruiters') return this.park(job, '', 'smartrecruiters');
+    if (!(await siteAllowed(job.url))) {
+      await store.updateJob(job.jobId, { status: 'needs_site', site: new URL(job.url).hostname, reason: 'Waiting for you to allow this employer site' });
+      this.log(`Waiting for you to allow ${new URL(job.url).hostname}: ${job.title} @ ${job.company}`);
+      return 'ready';
+    }
+    // The user's saved answers ("answer once") go to the form filler too, not only direct sends.
+    job.savedAnswers = await myAnswers();
     if (!(await this.submitOn())) {
       await this.ensurePage();
       await this.page.goto(atsFiller.formUrl(job.url));
@@ -289,15 +480,38 @@ export class AtsAgent extends SiteAgent {
       } catch (_) {}
       return this.park(job, '', 'review', { hold: filled >= 2 });
     }
+    // Human pace between sends: never two forms on the same hiring site back to back.
+    const gap = (ATS_GAP[ats] || [15000, 25000]); const since = Date.now() - (lastSentAt.get(ats) || 0);
+    if (since < gap[0]) { const w = gap[0] - since + Math.random() * (gap[1] - gap[0]); this.log(`Pausing ${Math.round(w / 1000)}s before the next ${ats} form`); await store.set('pace', { at: Date.now() + w }).catch(() => {}); await sleep(w); }
+    lastSentAt.set(ats, Date.now());
     await this.ensurePage();
     await this.page.goto(atsFiller.formUrl(job.url));
     await sleep(1500 + Math.random() * 1500);
     if (await blocked(this.page)) { reportOutcome(job.url, 'captcha'); return this.park(job, 'The site asked for a human check.', 'captcha'); }
-    const r = await atsFiller.fillExternalForm(this.page, job, job.cvPath, ats, { submit: true });
+    const formAt = Date.now() - 60000;
+    await store.updateJob(job.jobId, { step: 'Filling in the form' }).catch(() => {});
+    let r = await atsFiller.fillExternalForm(this.page, job, job.cvPath, ats, { submit: true });
+    // Greenhouse emailed a code: if the user's Gmail filter is set up, it arrives here in seconds.
+    if (r !== true && atsFiller.lastSubmitOutcome() === 'email_code') {
+      this.log(`Waiting for the emailed code: ${job.title} @ ${job.company}`);
+      const code = await waitForGhCode(formAt, job.company);
+      if (code) {
+        const ok = await atsFiller.submitEmailCode(this.page, code).catch(() => false);
+        this.log(ok ? `Entered the emailed code. Sent: ${job.title} @ ${job.company}` : `The emailed code was not accepted: ${job.title} @ ${job.company}`);
+        if (ok) r = true;
+      }
+    }
+    const stop = r === true ? null : atsFiller.lastFailureDetail();
+    if (stop) this.log(`Form stopped (${ats}, step ${stop.step}): still blank: ${(stop.fields || []).join('; ').slice(0, 200)}`);
     reportOutcome(job.url, r === true ? 'sent' : atsFiller.lastSubmitOutcome());
-    if (r === true) return true;
-    const why = { captcha: 'The site asked for a human check.', email_code: 'The site wanted a code from your email.', validation: "It asked a question your details can't answer.", empty: "It asked a question your details can't answer.", unconfirmed: "May not have gone through. The site didn't confirm it, so it won't be sent again." }[atsFiller.lastSubmitOutcome()] || "The form couldn't be finished.";
-    const kind = { captcha: 'captcha', email_code: 'email_code', validation: 'question', empty: 'question', unconfirmed: 'unconfirmed' }[atsFiller.lastSubmitOutcome()] || 'form';
+    if (r === true) {
+      // Proof it went: when, where, and the employer's own confirmation words.
+      const seen = await this.page.evaluate(() => ({ url: location.href, text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 400) })).catch(() => ({}));
+      await store.updateJob(job.jobId, { step: '', answersSent: atsFiller.lastAnswers(), proof: { at: new Date().toISOString(), site: ats, url: seen.url || '', text: seen.text || '' } }).catch(() => {});
+      return true;
+    }
+    const why = { check_first: 'The site asked for a human check before showing the form.', captcha: 'The site asked for a human check.', email_code: 'The site wanted a code from your email.', validation: "It asked a question your details can't answer.", empty: "It asked a question your details can't answer.", unconfirmed: "May not have gone through. The site didn't confirm it, so it won't be sent again." }[atsFiller.lastSubmitOutcome()] || "The form couldn't be finished.";
+    const kind = { check_first: 'check_first', captcha: 'captcha', email_code: 'email_code', validation: 'question', empty: 'question', unconfirmed: 'unconfirmed' }[atsFiller.lastSubmitOutcome()] || 'form';
     // Unconfirmed sends are done; everything else stopped on a filled form worth keeping.
     return this.park(job, why, kind, { hold: kind !== 'unconfirmed' });
   }
@@ -322,6 +536,7 @@ const MAX_HELD = 8;
 // What's left for the user on a kept tab.
 const LAST_STEP = {
   captcha: 'Already filled in. Pass the check on the page, then press Submit.',
+  check_first: 'Pass the check on the page. Job-AI then fills in the form for you to check and send.',
   email_code: 'Already filled in. Type the code from your email, then press Submit.',
   question: 'Already filled in. Answer the highlighted question, then press Submit.',
   form: 'Already filled in. Finish anything highlighted, then press Submit.',
@@ -376,6 +591,25 @@ const SENT_RE = /application (has been )?(received|submitted|sent)|thank you for
 // Fill and open: fill one waiting job in a tab the user can see and leave Submit to them.
 // Watches the tab and marks the job applied when the site confirms; closing the tab leaves
 // it in the list. Never presses Submit.
+// The site showed a human check instead of the form. The user passes it themselves (Job-AI never
+// does); once it has gone and the form is there, fill it in. Nothing is sent: the user presses Submit.
+async function fillAfterCheck(tab, job, ats, onChange) {
+  const until = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < until && !tab.isClosed()) {
+    await sleep(2000);
+    if (await atsFiller.humanCheckShown(tab).catch(() => true)) continue;
+    await sleep(2000); // let the form draw
+    try {
+      await atsFiller.fillExternalForm(tab, job, job.cvPath, ats, { submit: false });
+      const n = (await formState(tab).catch(() => ({ filled: 0 }))).filled;
+      store.log(n >= 2 ? `Filled after the check: ${job.title} @ ${job.company}. Check it, then press Submit.` : `Couldn't fill ${job.title} @ ${job.company} after the check. Fill it in on the page, then press Submit.`);
+      await store.updateJob(job.jobId, { waitKind: 'review', reason: n >= 2 ? 'Already filled in. Check it, then press Submit.' : 'Fill it in on the page, then press Submit.' });
+    } catch (_) {}
+    onChange();
+    return;
+  }
+}
+
 export async function fillAndOpen(jobId, onChange = () => {}) {
   const job = (await store.jobs()).find((j) => j.jobId === jobId && j.status === 'ready');
   if (!job) return { ok: false, message: 'That application is no longer waiting.' };
@@ -391,8 +625,9 @@ export async function fillAndOpen(jobId, onChange = () => {}) {
     tab = await Page.open(atsFiller.formUrl(job.url), { active: true });
     await sleep(2500);
   }
+  let waitForCheck = kept && job.waitKind === 'check_first';
   if (!kept) try {
-    if (await blocked(tab)) note = 'Pass the check on the page, then fill in and submit the form.';
+    if (await blocked(tab) || await atsFiller.humanCheckShown(tab).catch(() => false)) { waitForCheck = true; note = LAST_STEP.check_first; }
     else {
       await atsFiller.fillExternalForm(tab, job, job.cvPath, ats, { submit: false });
       const filled = await formState(tab).catch(() => ({ filled: 0 }));
@@ -400,6 +635,7 @@ export async function fillAndOpen(jobId, onChange = () => {}) {
     }
   } catch (_) { note = "Couldn't fill everything. Finish it on the page, then press Submit."; }
   store.log('⚠ ' + note);
+  if (waitForCheck) fillAfterCheck(tab, job, ats, onChange);
   const pageState = () => tab.evaluate(() => ({
     url: location.href,
     text: (document.body ? document.body.innerText : '').slice(0, 20000),
@@ -411,11 +647,47 @@ export async function fillAndOpen(jobId, onChange = () => {}) {
   // can say "thank you for your interest") or that shows once the Submit button has gone.
   (async () => {
     const until = Date.now() + 30 * 60 * 1000;
+    // What the user typed or picked themselves, kept so the next form with the same question
+    // is answered for them ("answer once"). Personal details and long texts are left out.
+    let learned = {};
     while (Date.now() < until && !tab.isClosed()) {
       await sleep(2000);
+      const snap = await tab.evaluate(() => {
+        const out = {};
+        const qOf = (el) => {
+          // A choice's own label is the option ("Yes"); the question is on its group.
+          if (el.type === 'radio') {
+            const g = el.closest('fieldset, [role="radiogroup"], [data-ui], [class*="field" i], [class*="question" i]');
+            let gq = g && ((g.querySelector('legend, [id$="_label"], label:not(:has(input))') || {}).innerText || g.getAttribute('aria-label') || '');
+            if (!gq && g && g.parentElement) gq = ((g.parentElement.querySelector('legend, label:not(:has(input))')) || {}).innerText || '';
+            return String(gq || '').replace(/\s+/g, ' ').replace(/\s*[*✱]\s*$/, '').trim();
+          }
+          const lab = (el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)) || el.closest('label');
+          const wrap = el.closest('fieldset, [class*="field" i], [class*="question" i]');
+          const t = (lab && lab.innerText) || el.getAttribute('aria-label') || (wrap && (wrap.querySelector('legend, label') || {}).innerText) || '';
+          return t.replace(/\s+/g, ' ').replace(/\s*[*✱]\s*$/, '').trim();
+        };
+        const PII = /name|e-?mail|phone|mobile|address|street|post ?code|zip|city|linkedin|website|portfolio|github|password|date of birth|national insurance|ssn|social security|cover letter|resume|\bcv\b/i;
+        for (const el of document.querySelectorAll('input[type="text"], input[type="number"], input:not([type]), textarea, select, input[type="radio"]:checked')) {
+          if (!el.offsetParent && el.type !== 'radio') continue;
+          const q = qOf(el); if (!q || q.length > 200 || PII.test(q)) continue;
+          const v = el.tagName === 'SELECT' ? ((el.options[el.selectedIndex] || {}).text || '').trim() : el.type === 'radio' ? ((el.closest('label') || {}).innerText || el.value || '').trim() : String(el.value || '').trim();
+          if (!v || v.length > 200 || /^(select|choose|please select)/i.test(v) || q.length < 8 || q.toLowerCase() === v.toLowerCase()) continue;
+          out[q] = v;
+        }
+        return out;
+      }).catch(() => null);
+      if (snap && Object.keys(snap).length) learned = snap;
       const st = await pageState().catch(() => null);
       if (!st) continue;
       if (/\/confirmation|\/thank[-_]?you|\/success/i.test(st.url) || (SENT_RE.test(st.text) && (!hadText || !st.submit))) {
+        try {
+          const mine = (await store.get('myAnswers')) || {};
+          const have = new Set(Object.values(mine).map((x) => questionAi.normQuestion(x && x.q)));
+          const add = {};
+          for (const [q, a] of Object.entries(learned)) { const k = questionAi.normQuestion(q); if (k && !have.has(k) && !questionAi.isSensitiveQuestion(q)) add['learned_' + k.slice(0, 60)] = { q, a, at: new Date().toISOString(), learned: true }; }
+          if (Object.keys(add).length) { await store.set('myAnswers', { ...mine, ...add }); store.log(`Saved ${Object.keys(add).length} of your answers for next time.`); }
+        } catch (_) {}
         await store.updateJob(job.jobId, { status: 'applied', appliedAt: new Date().toISOString(), reason: 'Sent by you' });
         store.log(`✓ Sent: ${job.title} @ ${job.company}`);
         onChange();

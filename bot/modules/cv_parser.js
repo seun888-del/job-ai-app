@@ -116,9 +116,17 @@ function parseJobHeader(line) {
   const t = line.trim();
   const pipe = t.indexOf('|');
   if (pipe < 1) return null;
-  const title = t.slice(0, pipe).trim();
+  let title = t.slice(0, pipe).trim();
   let rest    = t.slice(pipe + 1).trim();
   if (!title || !rest) return null;
+  // "Warehouse Operative - Amazon | Mar 2022 - Present": only dates after the pipe, so the
+  // company is in front of it, after a dash, comma or "at".
+  if (isDateLine(rest) || (DATE_TAIL.exec(rest) || {}).index === 0) {
+    const sep = title.match(/,\s*| at | @ | – | — | - /);
+    const company = sep ? title.slice(sep.index + sep[0].length).trim() : '';
+    if (sep) title = title.slice(0, sep.index).trim();
+    return { title, company, dates: rest.replace(/^[|\s]+/, '').replace(/\s{2,}/g, ' '), bullets: [] };
+  }
 
   const dm = DATE_ANY.exec(rest);
   let company = rest, dates = '';
@@ -168,6 +176,19 @@ function parseInlineHeader(line) {
   // Job titles and employers start with a capital ("Led the move to Windows 11, finished 2023 - 2024" is a sentence).
   if (!/^[A-Z0-9]/.test(title) || !/^[A-Z0-9]/.test(company)) return null;
   return { title, company, dates: m[1].replace(/\s{2,}/g, ' ').trim(), bullets: [] };
+}
+
+// "Stock Assistant, Tesco" with the dates on the next line: a short "Title, Company" (or
+// "Title - Company", "Title at Company") line followed by a line that is only a date range.
+function parseStackedHeader(line, next) {
+  const t = line.trim();
+  if (!next || !isDateLine(next) || t.length > 90 || isBullet(t) || /[.!?:;]$/.test(t) || DATE_ANY.test(t)) return null;
+  const sep = t.match(/,\s*| at | @ | – | — | - /);
+  if (!sep) return null;
+  const title = t.slice(0, sep.index).trim(), company = t.slice(sep.index + sep[0].length).trim();
+  if (!title || !company || title.split(/\s+/).length > 6 || company.split(/\s+/).length > 8) return null;
+  if (!/^[A-Z0-9]/.test(title) || !/^[A-Z0-9]/.test(company)) return null;
+  return { title, company, dates: '', bullets: [] };
 }
 
 function splitLines(cvText) {
@@ -222,15 +243,21 @@ function parseCV(cvText, opts = {}) {
   // ── Experience ───────────────────────────────────────────────────────────
   const experience = [];
   let afterBlank = false; // Word CVs: each bullet is its own paragraph, with a blank line between
-  for (const raw of (sections.experience || [])) {
+  const expLines = sections.experience || [];
+  for (const [li, raw] of expLines.entries()) {
     const line = raw.trim();
     if (!line) { afterBlank = true; continue; }
     const newPara = afterBlank; afterBlank = false;
     if (isBullet(line)) {
-      if (experience.length) experience[experience.length - 1].bullets.push(stripBullet(line));
+      const role = experience[experience.length - 1];
+      if (role) {
+        // Plain lines before the first marked bullet may be the role's one-line summary.
+        if (!role._marked) { role._marked = true; role._lead = role.bullets.length; }
+        role.bullets.push(stripBullet(line));
+      }
       continue;
     }
-    const header = parseJobHeader(line) || parseInlineHeader(line);
+    const header = parseJobHeader(line) || parseInlineHeader(line) || parseStackedHeader(line, expLines[li + 1]);
     if (header) { experience.push(header); continue; }
     // The role's dates on their own line, before any of its bullets.
     const cur = experience[experience.length - 1];
@@ -253,6 +280,17 @@ function parseCV(cvText, opts = {}) {
   }
   // Collapse internal whitespace inside bullets
   for (const job of experience) job.bullets = job.bullets.map(b => b.replace(/\s{2,}/g, ' ').trim()).filter(Boolean);
+  // A short sentence above the role's marked bullets ("Strategic operations partner for...") is its
+  // summary, shown in italics under the job line like the template. Never made up: only the CV's own line.
+  for (const job of experience) {
+    const lead = job._marked ? job._lead : 0;
+    delete job._marked; delete job._lead;
+    if (lead < 1 || lead > 2 || job.bullets.length <= lead) continue;
+    const sum = job.bullets.slice(0, lead).join(' ').replace(/\s{2,}/g, ' ').trim();
+    if (sum.length > 320 || sum.split(/\s+/).length < 6) continue;
+    job.summary = sum;
+    job.bullets = job.bullets.slice(lead);
+  }
 
   // ── Core strengths / highlights: a short bullet list, kept as written ─────
   const strengths = [];

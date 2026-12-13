@@ -8,6 +8,34 @@ import { scoreJob } from './scorer.js';
 
 const salary = require('../../../bot/modules/salary_filter');
 const sponsorship = require('../../../bot/modules/sponsorship');
+const jobTypes = require('../../../bot/modules/job_types');
+
+// Another job type the user added (job_types.js), or null for the main search.
+const typeOf = (job) => (job.source === 'usajobs' ? null : jobTypes.typeFor(String(job.title || '').split('\n')[0], { searchTerms: cfg.PRIMARY_SEARCHES || [], jobTypes: cfg.JOB_TYPES || [] }));
+// Jobs for a job type added in the last 30 minutes are tailored first, so the user sees results.
+const freshFirst = (list) => ((cfg.JOB_TYPES || []).some((jt) => jobTypes.isFresh(jt))
+  ? list.filter((j) => jobTypes.isFresh(typeOf(j))).concat(list.filter((j) => !jobTypes.isFresh(typeOf(j)))) : list);
+// Extra job types get at most EXTRA_DAILY of today's applications while the main search still has
+// jobs waiting (the main titles are what the user came for). With nothing else waiting, no limit.
+async function extraTypeFull(job) {
+  const jt = (cfg.JOB_TYPES || []).find((t) => t.id === job.jobType) || typeOf(job);
+  if (!job.jobType && !jt) return false;
+  // A career track set to "same priority as my main jobs" has no daily share.
+  if (jt && jt.share === 'equal') return false;
+  const today = new Date().toDateString();
+  const all = await store.jobs();
+  const sentExtra = all.filter((j) => j.status === 'applied' && j.jobType && j.appliedAt && new Date(j.appliedAt).toDateString() === today).length;
+  if (sentExtra < jobTypes.EXTRA_DAILY) return false;
+  return all.some((j) => ['pending', 'cv_ready'].includes(j.status) && !j.jobType && !typeOf(j));
+}
+// Tailored jobs waiting to be sent. Extra-type ones held back by the daily share don't count, or
+// they would stop the main search's jobs from being tailored.
+async function backlog() {
+  const n = await store.readyBacklog();
+  const held = (await store.byStatus('cv_ready')).find((j) => j.jobType);
+  if (!held || !(await extraTypeFull(held))) return n;
+  return n - (await store.byStatus('cv_ready')).filter((j) => j.jobType).length;
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ROUND_MS = 20 * 60 * 1000;
 const llm = require('../shims/llm.js');
@@ -38,9 +66,18 @@ export function detectWorkType(d) {
 // page draws in it, so watch for that and minimise it again. The watch ends a few seconds after
 // the first restore, or when Job-AI shows the window on purpose (showWindow).
 const watching = new Map();
-export async function openMinimised(opts = { url: 'about:blank' }) {
+// Windows Job-AI opened this session: 'work' (the agents' tabs) or 'held' (forms waiting for the
+// user). Kept in session storage so background.js can close the work window when the Job-AI page
+// closes, and so the leftover-window clean-up never touches a window that's in use.
+export const ownWindowIds = new Set();
+async function noteOwnWindow(id, kind) {
+  ownWindowIds.add(id);
+  try { const { ownWindows = {} } = await chrome.storage.session.get('ownWindows'); ownWindows[id] = kind; await chrome.storage.session.set({ ownWindows }); } catch (_) {}
+}
+export async function openMinimised(opts = { url: 'about:blank' }, kind = '') {
   const win = await chrome.windows.create({ ...opts, focused: false, state: 'minimized' }).catch(() => null);
   if (!win) return null;
+  if (kind) noteOwnWindow(win.id, kind);
   if (win.state !== 'minimized') await chrome.windows.update(win.id, { state: 'minimized' }).catch(() => {});
   let ending = false;
   const stop = () => { chrome.windows.onBoundsChanged.removeListener(fix); chrome.windows.onRemoved.removeListener(gone); watching.delete(win.id); };
@@ -69,7 +106,7 @@ export async function agentWindow(agent) {
   winUsers.add(agent);
   const id = sharedWin && (await sharedWin);
   if (id && (await chrome.windows.get(id).catch(() => null))) return id;
-  sharedWin = openMinimised();
+  sharedWin = openMinimised(undefined, 'work');
   return sharedWin;
 }
 export async function releaseWindow(agent) {
@@ -86,7 +123,9 @@ export function stopOnWindowClose(agent) {
   const onRemoved = (id) => {
     if (id !== agent.windowId) return;
     agent.windowId = null;
-    if (agent.running) { agent.running = false; agent.log('Browser window closed. Agent stopped.'); agent.onChange(); }
+    // Closed by hand or by accident: this run ends, and the dashboard starts the agent again in a
+    // minute with a fresh window, unless the user presses Stop applying in the meantime.
+    if (agent.running) { agent.running = false; agent.windowClosed = true; agent.log('Work window closed. Starting again in a minute. To stop, press Stop applying.'); agent.onChange(); }
   };
   chrome.windows.onRemoved.addListener(onRemoved);
   return () => chrome.windows.onRemoved.removeListener(onRemoved);
@@ -107,10 +146,10 @@ export class SiteAgent {
     this.preparing = true;
     this._prep = (async () => {
       try {
-        // Two applications ready, so the first two go out within seconds of Start. A job can still
-        // fail the CV match after it's found: up to 10 tries.
-        for (let i = 0; i < 10 && this.preparing; i++) {
-          if ((await store.byStatus('cv_ready', this.source)).length >= 2) break;
+        // Four applications ready, so the first four go out within a minute of Start. A job can
+        // still fail the CV match after it's found: up to 16 tries.
+        for (let i = 0; i < 16 && this.preparing; i++) {
+          if ((await store.byStatus('cv_ready', this.source)).length >= 4) break;
           await this.prepareSearch();
           if (!this.preparing || !(await store.byStatus('pending', this.source)).length) break;
           await this.scorePending({ untilOneReady: true });
@@ -178,8 +217,10 @@ export class SiteAgent {
     this.page = await Page.open('about:blank', { windowId: this.windowId });
     return this.page;
   }
-  stop() { this.preparing = false; if (this._running) { this.running = false; this.log('Stopping after the current step.'); this.onChange(); } }
-  async wait(until) { while (this.running && Date.now() < until) await sleep(1000); }
+  stop() { this.preparing = false; this.wanted = false; if (this._running) { this.running = false; this.log('Stopping after the current step.'); this.onChange(); } }
+  async wait(until) { while (this.running && Date.now() < until && !this._wake) await sleep(1000); this._wake = false; }
+  // Search again now instead of at the next round (a job type was just added).
+  wakeUp() { if (this.running) this._wake = true; }
 
   // Common skip rules before a job is queued (same as the app's filterAndQueue).
   async queueIfWanted(job, details) {
@@ -208,11 +249,11 @@ export class SiteAgent {
   }
 
   async scorePending({ untilOneReady = false } = {}) {
-    for (const job of await store.byStatus('pending', this.source)) {
+    for (const job of freshFirst(await store.byStatus('pending', this.source))) {
       if (!this.running) return;
       // Only tailor what can still be sent today (+2 spare). The rest wait until tomorrow.
       const left = Math.max(0, cfg.MAX_APPLICATIONS_PER_DAY - (await store.capUsed()));
-      if ((await store.readyBacklog()) >= left + 2) return;
+      if ((await backlog()) >= left + 2) return;
       await scoreJob(job, (m) => this.log(m)).catch((e) => this.log('Scoring error: ' + e.message));
       this.onChange();
       if (untilOneReady && (await store.byStatus('cv_ready', this.source)).length) return;
@@ -230,8 +271,13 @@ export class SiteAgent {
       if (!this.running) return false;
       // Only tailor what can still be sent today (+2 spare). The rest wait until tomorrow.
       const left = Math.max(0, cfg.MAX_APPLICATIONS_PER_DAY - (await store.capUsed()));
-      if ((await store.readyBacklog()) >= left + 2) return false;
-      const job = (await store.byStatus('pending', this.source)).find((j) => !tried.has(j.jobId));
+      if ((await backlog()) >= left + 2) return false;
+      let job = null;
+      for (const j of freshFirst(await store.byStatus('pending', this.source))) {
+        if (tried.has(j.jobId)) continue;
+        if (await extraTypeFull(j)) { tried.add(j.jobId); continue; } // waits for tomorrow
+        job = j; break;
+      }
       if (!job) return false;
       tried.add(job.jobId);
       await scoreJob(job, (m) => this.log(m)).catch((e) => this.log('Scoring error: ' + e.message));
@@ -250,10 +296,12 @@ export class SiteAgent {
 
   async applyReady() {
     const order = {}; cfg.WORK_TYPE_PRIORITY.forEach((w, i) => { order[w] = i; });
-    const ready = (await store.byStatus('cv_ready', this.source)).sort((a, b) => (order[a.workType] ?? 99) - (order[b.workType] ?? 99));
+    const ready = freshFirst((await store.byStatus('cv_ready', this.source)).sort((a, b) => (order[a.workType] ?? 99) - (order[b.workType] ?? 99)));
     for (const job of ready) {
       if (!this.running) return;
       if ((await store.capUsed()) >= cfg.MAX_APPLICATIONS_PER_DAY) { this.log(cfg.MOVE.on && (await store.monthLeft()) <= 0 ? "This month's limit is reached." : 'Daily limit reached.'); return; }
+      // Left ready for tomorrow (or for when the main search runs out of jobs).
+      if (await extraTypeFull(job)) { if (this._extraMsg !== new Date().toDateString()) this.log(`${jobTypes.EXTRA_DAILY} applications sent for your extra jobs today. Your main jobs go first now.`); this._extraMsg = new Date().toDateString(); continue; }
       await store.updateJob(job.jobId, { status: 'applying' });
       this.log(`Applying: ${job.title} @ ${job.company}`);
       let r;

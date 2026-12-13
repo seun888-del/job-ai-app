@@ -4,13 +4,26 @@
 const { OPS } = require('../../../bot/modules/dom_ops');
 const REG = require('../generated/ops');
 
+// Open shadow roots under root (SmartRecruiters and other sites build forms from web
+// components). Searched like Playwright does, so the same selectors reach those fields.
+function shadowRoots(root) {
+  const out = [];
+  const walk = (r) => { const w = document.createTreeWalker(r, NodeFilter.SHOW_ELEMENT); let n = w.currentNode; while (n) { if (n.shadowRoot) { out.push(n.shadowRoot); walk(n.shadowRoot); } n = w.nextNode(); } };
+  walk(root);
+  return out;
+}
+function qsa(root, css) {
+  const els = Array.from(root.querySelectorAll(css));
+  for (const r of shadowRoots(root)) for (const e of r.querySelectorAll(css)) els.push(e);
+  return els;
+}
 const isVisible = (el) => !!el && (el.offsetParent !== null || (el.getClientRects && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden'));
 const textOf = (e) => (e.innerText || e.textContent || e.value || '').replace(/\s+/g, ' ').trim();
 
 function splitTop(sel) {
-  const parts = []; let depth = 0, quote = '', cur = '';
+  const parts = []; let depth = 0, quote = '', cur = '', esc = false;
   for (const ch of sel) {
-    if (quote) { cur += ch; if (ch === quote) quote = ''; continue; }
+    if (quote) { cur += ch; if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === quote) quote = ''; continue; }
     if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
     if (ch === '(' || ch === '[') depth++;
     if (ch === ')' || ch === ']') depth--;
@@ -35,27 +48,30 @@ function findOne(part, root) {
   if (part.startsWith('@role=')) {
     const [role, name, exact] = part.slice(6).split('|');
     const re = name.startsWith('re:') ? part.slice(6).split('|').slice(1, 3).join('|') : name;
-    return Array.from(root.querySelectorAll(ROLE_SEL[role] || `[role=${role}]`)).filter((e) => !name || matchText(accName(e), re, exact === '1'));
+    return qsa(root, ROLE_SEL[role] || `[role=${role}]`).filter((e) => !name || matchText(accName(e), re, exact === '1'));
   }
   if (part.startsWith('@text=')) {
     const body = part.slice(6); const exact = body.endsWith('|1'); const want = body.replace(/\|[01]$/, '');
-    const all = Array.from(root.querySelectorAll('body *')).filter((e) => e.children.length === 0 || /^(BUTTON|A|LABEL|SPAN)$/.test(e.tagName));
+    const all = qsa(root, root === document ? 'body *' : '*').filter((e) => e.children.length === 0 || /^(BUTTON|A|LABEL|SPAN)$/.test(e.tagName));
     return all.filter((e) => matchText(textOf(e), want, exact));
   }
   if (part.startsWith('@label=')) {
     const want = part.slice(7).toLowerCase();
-    return Array.from(root.querySelectorAll('label')).filter((l) => textOf(l).toLowerCase().includes(want)).map((l) => (l.htmlFor && document.getElementById(l.htmlFor)) || l.querySelector('input,select,textarea')).filter(Boolean);
+    return qsa(root, 'label').filter((l) => textOf(l).toLowerCase().includes(want)).map((l) => (l.htmlFor && l.getRootNode().getElementById && l.getRootNode().getElementById(l.htmlFor)) || l.querySelector('input,select,textarea')).filter(Boolean);
   }
   let css = part, visible = false; const texts = [];
   css = css.replace(/:has-text\((["'])(.*?)\1\)/g, (m, q, t) => { texts.push(t.toLowerCase()); return ''; });
   css = css.replace(/:text\((["'])(.*?)\1\)/g, (m, q, t) => { texts.push(t.toLowerCase()); return ''; });
   css = css.replace(/:visible\b/g, () => { visible = true; return ''; });
+  const res = [];
+  css = css.replace(/:text-re\("((?:[^"\\]|\\.)*)"\)/g, (m, body) => { const raw = JSON.parse('"' + body + '"'); const at = raw.lastIndexOf('|'); res.push(new RegExp(raw.slice(0, at), raw.slice(at + 1))); return ''; });
   css = css.replace(/^text=(["']?)(.*)\1$/, (m, q, t) => { texts.push(t.toLowerCase()); return '*'; });
   css = css.trim() || '*';
   let els;
-  try { els = Array.from(root.querySelectorAll(css)); } catch (_) { return []; }
+  try { els = qsa(root, css); } catch (_) { return []; }
   if (visible) els = els.filter(isVisible);
   if (texts.length) els = els.filter((e) => { const t = textOf(e).toLowerCase(); return texts.every((x) => t.includes(x)); });
+  if (res.length) els = els.filter((e) => res.every((re) => re.test(textOf(e))));
   return els;
 }
 
@@ -77,8 +93,66 @@ const fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true }));
 const setValue = (el, v) => {
   const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
   const d = Object.getOwnPropertyDescriptor(proto, 'value');
+  const prev = el.value;
   if (d && d.set) d.set.call(el, v); else el.value = v;
+  // React keeps its own copy of the last value; reset it so React sees the change.
+  const tracker = el._valueTracker;
+  if (tracker && typeof tracker.setValue === 'function' && prev !== v) tracker.setValue(prev);
 };
+// Human pace: real typing is one key at a time with small uneven gaps, and a click comes after
+// the pointer reaches the element. If Chrome is slowing timers in a hidden window (a 70 ms wait
+// takes most of a second), the rest is done at once so an application never takes minutes.
+const nap = (ms) => new Promise((r) => setTimeout(r, ms));
+const TEXTY = /^(text|email|tel|search|url|password|)$/;
+async function humanPause(min, max) { const want = min + Math.random() * (max - min); const t = performance.now(); await nap(want); return performance.now() - t < want + 400; }
+function pointerAt(el) {
+  const r = el.getBoundingClientRect(); const x = r.left + r.width * (0.35 + Math.random() * 0.3), y = r.top + r.height * (0.35 + Math.random() * 0.3);
+  const o = { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y, button: 0, view: window };
+  const P = typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+  el.dispatchEvent(new P('pointerover', { ...o, pointerType: 'mouse' })); el.dispatchEvent(new MouseEvent('mouseover', o));
+  el.dispatchEvent(new P('pointermove', { ...o, pointerType: 'mouse' })); el.dispatchEvent(new MouseEvent('mousemove', o));
+  return { o, P };
+}
+async function humanType(el, text, append) {
+  const v = String(text == null ? '' : text);
+  const textual = el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && TEXTY.test(String(el.getAttribute('type') || '').toLowerCase()));
+  if (el.focus) el.focus();
+  if (!textual || el.isContentEditable) {
+    if (el.isContentEditable) el.textContent = append ? (el.textContent || '') + v : v; else setValue(el, append ? (el.value || '') + v : v);
+    fire(el, 'input'); fire(el, 'change'); return true;
+  }
+  let cur = append ? String(el.value || '') : '';
+  if (!append && el.value) { setValue(el, ''); fire(el, 'input'); }
+  // Long answers (cover letters): the first words typed, the rest pasted, as people do.
+  const typedPart = v.length > 60 ? v.slice(0, 15) : v;
+  let live = true, sinceRest = 0, restAt = 6 + Math.floor(Math.random() * 5);
+  for (const ch of typedPart) {
+    const k = { key: ch, bubbles: true, cancelable: true, composed: true };
+    el.dispatchEvent(new KeyboardEvent('keydown', k));
+    cur += ch; setValue(el, cur);
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: ch }));
+    el.dispatchEvent(new KeyboardEvent('keyup', k));
+    if (live) { live = await humanPause(45, 95); if (++sinceRest >= restAt && live) { live = await humanPause(150, 300); sinceRest = 0; restAt = 6 + Math.floor(Math.random() * 5); } }
+  }
+  if (typedPart.length < v.length) {
+    if (live) await humanPause(400, 700);
+    cur += v.slice(typedPart.length); setValue(el, cur);
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: v.slice(typedPart.length) }));
+  }
+  fire(el, 'change');
+  return true;
+}
+async function humanClick(el) {
+  el.scrollIntoView({ block: 'center' });
+  await humanPause(350, 850);
+  const { o, P } = pointerAt(el);
+  el.dispatchEvent(new P('pointerdown', { ...o, pointerType: 'mouse' })); el.dispatchEvent(new MouseEvent('mousedown', o));
+  if (el.focus) el.focus();
+  await humanPause(45, 110);
+  el.dispatchEvent(new P('pointerup', { ...o, pointerType: 'mouse' })); el.dispatchEvent(new MouseEvent('mouseup', o));
+  el.click();
+  return true;
+}
 let markN = 0;
 const mark = (e) => { if (!e.dataset.jobaiH) e.dataset.jobaiH = String(Date.now() % 1e7) + '_' + (++markN); return e.dataset.jobaiH; };
 
@@ -111,7 +185,7 @@ function act(sel, idx, action, arg, scope) {
   if (action === 'mark') return el ? mark(el) : null;
   if (!el) throw new Error('no element for ' + sel);
   switch (action) {
-    case 'click': el.scrollIntoView({ block: 'center' }); if (el.focus) el.focus(); el.click(); return true;
+    case 'click': return humanClick(el);
     case 'check':
     case 'uncheck': {
       const want = action === 'check';
@@ -130,9 +204,10 @@ function act(sel, idx, action, arg, scope) {
     case 'innerText': return el.innerText || '';
     case 'textContent': return el.textContent || '';
     case 'inputValue': return el.value || '';
+    case 'hit': { const t = document.elementFromPoint(arg.x, arg.y); return !!t && (t === el || el.contains(t) || t.contains(el)); }
     case 'box': { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }
-    case 'fill': if (el.focus) el.focus(); if (el.isContentEditable) el.textContent = String(arg ?? ''); else setValue(el, String(arg == null ? '' : arg)); fire(el, 'input'); fire(el, 'change'); return true;
-    case 'type': if (el.focus) el.focus(); setValue(el, (el.value || '') + arg); fire(el, 'input'); fire(el, 'change'); return true;
+    case 'fill': el.scrollIntoView({ block: 'center' }); return humanType(el, arg, false);
+    case 'type': return humanType(el, arg, true);
     case 'press': if (el.focus) el.focus(); key(el, arg); return true;
     case 'dispatch': el.dispatchEvent(arg === 'click' ? new MouseEvent('click', { bubbles: true, cancelable: true }) : new Event(arg, { bubbles: true })); return true;
     case 'selectOption': {
@@ -172,4 +247,4 @@ if (!globalThis.__jobaiChooserGuard) {
   }, true);
 }
 
-globalThis.__jobai = { act, version: 3 };
+globalThis.__jobai = { act, version: 4 };

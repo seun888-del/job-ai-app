@@ -4,7 +4,9 @@ const URL = chrome.runtime.getURL('dashboard.html');
 async function openDashboard(quiet) {
   const [tab] = await chrome.tabs.query({ url: URL });
   if (tab) { if (quiet !== true) { await chrome.tabs.update(tab.id, { active: true }); await chrome.windows.update(tab.windowId, { focused: true }); } return; }
-  await chrome.tabs.create({ url: URL, pinned: true, active: quiet !== true });
+  const t = await chrome.tabs.create({ url: URL, pinned: true, active: quiet !== true });
+  // Chrome's Memory Saver must never put this tab to sleep: the agents run in it.
+  if (t) await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
 }
 
 chrome.action.onClicked.addListener(() => openDashboard());
@@ -29,12 +31,30 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, reply) => {
 });
 // "Open when Chrome starts" (dashboard, This computer): open the dashboard in the background and
 // tell it Chrome has just started, so it carries on with the agents that were running.
-chrome.runtime.onStartup.addListener(async () => {
-  const { settings } = await chrome.storage.local.get('settings');
-  if (!settings || !settings.openOnStartup) return;
-  await chrome.storage.local.set({ startupOpen: Date.now() });
-  openDashboard(true);
-});
+// On unless the user turned it off. Left unset, it only opens when agents were running as Chrome
+// closed (most people close Chrome at night and never reopened Job-AI, so nothing was sent).
+async function onChromeStart() {
+  const { settings, runningAgents } = await chrome.storage.local.get(['settings', 'runningAgents']);
+  const on = settings && settings.openOnStartup;
+  if (!settings || on === false) return;
+  if (on !== true && !(runningAgents || []).length) return;
+  await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'chrome' });
+  await openDashboard(true);
+  // Chrome can restore the pinned Job-AI tab before the extension is ready, leaving an error page
+  // where the agents should run. A Job-AI tab with no live page behind it is loaded again.
+  setTimeout(reloadDeadDashboard, 5000);
+}
+async function reloadDeadDashboard() {
+  const tabs = await chrome.tabs.query({ url: URL }).catch(() => []);
+  if (!tabs.length || !chrome.runtime.getContexts) return;
+  const live = await chrome.runtime.getContexts({ contextTypes: ['TAB'] }).catch(() => null);
+  if (!live) return;
+  const liveTabs = new Set(live.map((c) => c.tabId));
+  for (const t of tabs) if (!liveTabs.has(t.id)) await chrome.tabs.reload(t.id).catch(() => {});
+}
+chrome.runtime.onStartup.addListener(onChromeStart);
+// Test builds only: a test Chrome loads the extension fresh each launch, so onStartup never fires.
+if (process.env.JOBAI_TEST === '1') globalThis.__jobaiChromeStart = onChromeStart;
 chrome.runtime.onInstalled.addListener(async (d) => {
   if (d.reason === 'install') openDashboard();
   // People who had Job-AI before extra job sites (0.5.41) see a one-time Dashboard card about them.
@@ -58,3 +78,38 @@ chrome.runtime.onUpdateAvailable.addListener(async (d) => {
   if (!tab) { chrome.runtime.reload(); return; }
   await chrome.storage.local.set({ updatePending: d.version });
 });
+
+// The Job-AI page closed (the agents run in it, so they stopped too): close the agents' working
+// window so it isn't left behind. Forms waiting for the user stay; Job-AI tidies those on next start.
+chrome.tabs.onRemoved.addListener(async (tabId, info) => {
+  const [dash] = await chrome.tabs.query({ url: URL });
+  if (dash) return;
+  await reopenIfRunning(info).catch(() => {});
+  const { ownWindows = {} } = await chrome.storage.session.get('ownWindows').catch(() => ({}));
+  let changed = false;
+  for (const [id, kind] of Object.entries(ownWindows)) {
+    if (kind !== 'work') continue;
+    await chrome.windows.remove(Number(id)).catch(() => {});
+    delete ownWindows[id]; changed = true;
+  }
+  if (changed) await chrome.storage.session.set({ ownWindows }).catch(() => {});
+});
+
+// The Job-AI tab was closed while agents were running (not stopped with Stop): open it again,
+// pinned and in the background, and carry on. Closing it a second time soon after means the
+// user wants it closed, so it stays closed until Chrome starts again. Not when a whole window
+// or Chrome is closing (Chrome start carries on then), and not while an update is applied.
+async function reopenIfRunning(info) {
+  if (!info || info.isWindowClosing) return;
+  const { runningAgents, settings, updatePending, resumeAfterUpdate } = await chrome.storage.local.get(['runningAgents', 'settings', 'updatePending', 'resumeAfterUpdate']);
+  if (!(runningAgents || []).length || updatePending || resumeAfterUpdate) return;
+  if (settings && settings.openOnStartup === false) return;
+  const { reopenedAt = 0, keepClosed } = await chrome.storage.session.get(['reopenedAt', 'keepClosed']).catch(() => ({}));
+  if (keepClosed) return;
+  if (Date.now() - reopenedAt < 3 * 60 * 1000) { await chrome.storage.session.set({ keepClosed: true }).catch(() => {}); return; }
+  const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+  if (!wins.length) return;
+  await chrome.storage.session.set({ reopenedAt: Date.now() }).catch(() => {});
+  await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'closed' });
+  await openDashboard(true);
+}

@@ -14,6 +14,8 @@ const { generateCoverLetter } = require('../../../bot/modules/cover_letter');
 const { isRelevantRole } = require('../../../bot/modules/relevance_gate');
 const { writeFederalPDF } = require('../../../bot/modules/federal_resume');
 const { widerLevel } = require('../../../bot/modules/federal_jd');
+const jobTypes = require('../../../bot/modules/job_types');
+const { isEntryJob, transferableCheck } = require('../../../bot/modules/transferable');
 
 const BOOST_TARGET = 85;
 
@@ -28,7 +30,10 @@ function boostCVText(cvText, keywords) {
 function preFilter(job) {
   const move = cfg.moveCheck(job);
   if (move) return move;
-  const { experienceLevel, openToLowerLevel, employmentType = [], salaryExpectation, country } = cfg.APPLICANT;
+  const { openToLowerLevel, employmentType = [], salaryExpectation, country } = cfg.APPLICANT;
+  // A career track can have its own level (a move into a new field usually starts at entry level).
+  const track = job.source === 'usajobs' ? null : jobTypes.typeFor(String(job.title || '').split('\n')[0].trim(), { searchTerms: cfg.PRIMARY_SEARCHES || [], jobTypes: cfg.JOB_TYPES || [] });
+  const experienceLevel = (track && track.level) || cfg.APPLICANT.experienceLevel;
   const title = (job.title || '').toLowerCase();
   const desc = String(job.description || '').slice(0, 1500);
   if (experienceLevel) {
@@ -96,26 +101,33 @@ function whatChanged(base, t) {
 }
 
 export async function scoreJob(job, log) {
-  const cvs = await allCvs();
+  let cvs = await allCvs();
   if (!cvs.length) { log('Add your CV on the Setup page first.'); return; }
   if (!job.description || job.description.trim().length < 30) { await store.updateJob(job.jobId, { status: 'skipped', reason: 'No job description' }); return; }
   const why = preFilter(job);
   if (why) { await store.updateJob(job.jobId, { status: 'skipped', reason: why }); log(`Skipped: ${String(job.title || '').split('\n')[0].trim()} (${why})`); return; }
 
   const jobTitle = String(job.title || '').split('\n')[0].trim();
+  // Another job type the user added (job_types.js): a wider match, the CV they picked for it, and
+  // the CV and letter written around transferable skills. Federal jobs keep their own rules.
+  const jt = job.source === 'usajobs' ? null : jobTypes.typeFor(jobTitle, { searchTerms: cfg.PRIMARY_SEARCHES || [], jobTypes: cfg.JOB_TYPES || [] });
+  if (jt && jt.cvId && cvs.some((c) => c.id === jt.cvId)) cvs = cvs.filter((c) => c.id === jt.cvId);
+  // A CV uploaded for one career track is only used for that track's jobs.
+  else if (!jt && cvs.some((c) => !c.trackOnly)) cvs = cvs.filter((c) => !c.trackOnly);
+  const tag = jt ? { jobType: jt.id } : {};
   // Federal jobs: one match level wider than the user's setting (see federal_jd.js).
-  const level = job.source === 'usajobs' ? widerLevel(cfg.MATCH_LEVEL) : cfg.MATCH_LEVEL;
+  const level = jt ? 'wide' : job.source === 'usajobs' ? widerLevel(cfg.MATCH_LEVEL) : cfg.MATCH_LEVEL;
   // Faster: the role check and the keyword scoring (each an AI call) run at the same time.
   const scoreText = (job.source === 'usajobs' && job.scoreText) || job.description;
-  const scoreOpts = { federal: job.source === 'usajobs' && !!job.scoreText, jobbank: job.source === 'jobbank' };
+  const scoreOpts = { federal: job.source === 'usajobs' && !!job.scoreText, jobbank: job.source === 'jobbank', title: jobTitle, company: job.company, location: job.location };
   const scored = Promise.all(cvs.map((c) => { const raw = cleanText(c.text); return cvScorer.scoreCV(raw, scoreText, scoreOpts).then((r) => ({ r }), (err) => ({ err })); }));
   try {
     const rel = await isRelevantRole({ jobTitle, jdText: job.description, targetRoles: cfg.JOB_SEARCHES });
     if (!rel.relevant) { await store.updateJob(job.jobId, { status: 'skipped', reason: `Off-target role: ${rel.reason}` }); log(`Skipped: ${jobTitle} (not the kind of role you search for)`); return; }
   } catch (_) { /* fail open */ }
 
-  await store.updateJob(job.jobId, { status: 'processing' });
-  log(`Scoring: ${jobTitle} @ ${job.company}${cvs.length > 1 ? ` (${cvs.length} CVs)` : ''}`);
+  await store.updateJob(job.jobId, { status: 'processing', step: 'Reading the job', ...tag });
+  log(`Scoring: ${jobTitle} @ ${job.company}${jt ? ` (your "${jt.title}" job type)` : ''}${cvs.length > 1 ? ` (${cvs.length} CVs)` : ''}`);
   // Same rule as the app's Scorer, for each CV: the must-haves check (cv_scorer.matchFit) decides
   // if it fits; a fitting CV gets the missing keywords added. The best fitting CV is used.
   let best = null;
@@ -135,7 +147,7 @@ export async function scoreJob(job, log) {
     const fit = cvScorer.matchFit(raw, r.allKeywords, level);
     let score = r.score, text = raw;
     if (fit.pass && score < BOOST_TARGET && (r.missingKeywords || []).length) { text = boostCVText(raw, r.missingKeywords); score = cvScorer.rescoreCV(text, r.allKeywords).score; }
-    if (!best || (fit.pass && !best.fit.pass) || (fit.pass === best.fit.pass && score > best.score)) best = { cv: c, raw, cvText: text, score, fit, missing: r.missingKeywords || [], all: r.allKeywords || [] };
+    if (!best || (fit.pass && !best.fit.pass) || (fit.pass === best.fit.pass && score > best.score)) best = { cv: c, raw, cvText: text, score, before: r.score, fit, missing: r.missingKeywords || [], all: r.allKeywords || [] };
   }
   // best.cvText has the advert's missing keywords added as "Additional Skills" (boostCVText): that
   // padded text is only for the match score. Everything that goes to an employer (the full-text
@@ -143,6 +155,23 @@ export async function scoreJob(job, log) {
   const cv = best.cv, raw = best.raw, missing = best.missing;
   let score = best.score;
   const cvText = raw;
+  // Career changers: an entry-level job the keyword check turned down gets one recruiter-style
+  // AI look at transferable skills (bot/modules/transferable.js). Only for people who target
+  // entry level or added this as a job type; a clear keyword pass never gets here.
+  let via = 'keywords';
+  // Not set counts too: only people who said they target mid level or above are left out.
+  const entryTarget = ['entry', 'junior', ''].includes(cfg.APPLICANT.experienceLevel || '') || !!jt;
+  // Also when the keyword check only just passed: such a CV rarely reaches the keyword floor after
+  // tailoring (seen: 14% against 35%), so it was skipped later anyway.
+  const weak = !best.fit.pass || best.score < cvScorer.sentFloor(level);
+  if (weak && !job.userPicked && job.source !== 'usajobs' && entryTarget && isEntryJob(jobTitle, job.description)) {
+    let tc = await transferableCheck(best.raw, jobTitle, job.description);
+    if (tc.error) tc = await transferableCheck(best.raw, jobTitle, job.description); // a busy AI: once more
+    if (!tc.eligible && !best.fit.pass) log(`Not a career move fit: ${jobTitle} (${tc.error ? 'AI check failed' : tc.disqualifiers.length ? 'needs ' + tc.disqualifiers.slice(0, 2).join(', ') : 'not enough related experience'})`);
+    if (tc.eligible) { via = 'transferable'; best.fit = { ...best.fit, pass: true }; log(`Career move fit: ${jobTitle} (${tc.evidence.slice(0, 3).join(', ')})`); }
+    else if (tc.disqualifiers.length) best.fit = { ...best.fit, reason: `${best.fit.reason}; needs ${tc.disqualifiers.slice(0, 2).join(', ')}`.slice(0, 160) };
+  }
+  const careerMove = !!jt || via === 'transferable';
   // A close miss the user picked themselves ("Tailor and send") goes through the match checks.
   if (!best.fit.pass && !job.userPicked) {
     await store.updateJob(job.jobId, { status: 'skipped', cvScore: score, reason: `Not a close enough match (${best.fit.reason})` });
@@ -150,7 +179,8 @@ export async function scoreJob(job, log) {
   }
 
   // Faster: the cover letter is written while the CV is tailored (it needs neither the other).
-  const coverP = job.source === 'usajobs' ? null : generateCoverLetter(jobTitle, job.company, job.description, raw, missing).catch(() => null);
+  await store.updateJob(job.jobId, { step: `Writing your CV (${score}% match)` }).catch(() => {});
+  const coverP = job.source === 'usajobs' ? null : generateCoverLetter(jobTitle, job.company, job.description, raw, missing, { transferable: careerMove }).catch(() => null);
 
   // Tailored CV in the app's fixed layout.
   const full = `${cfg.APPLICANT.firstName} ${cfg.APPLICANT.lastName}`.trim();
@@ -163,7 +193,7 @@ export async function scoreJob(job, log) {
     if (!base.experience.length || !bullets) throw new Error('no work experience parsed');
     const missingSet = new Set(missing.map((k) => String(k).toLowerCase()));
     const matchedKeywords = best.all.filter((k) => k && k.term && !missingSet.has(String(k.term).toLowerCase()));
-    const t = await tailorStructured(base, jobTitle, job.description, missing, raw, { matchedKeywords });
+    const t = await tailorStructured(base, jobTitle, job.description, missing, raw, { matchedKeywords, transferable: careerMove });
     changes = whatChanged(base, t);
     const A = cfg.APPLICANT;
     const contact = [A.location, A.phone, A.email].map((s) => String(s || '').trim()).filter(Boolean).join('   |   ');
@@ -189,7 +219,10 @@ export async function scoreJob(job, log) {
   }
 
   // Too weak even after tailoring: skip it rather than spend an application on it.
-  const floor = cvScorer.sentFloor(level);
+  // A career-move job can't reach a keyword floor without claiming experience the person hasn't
+  // got (a test: 11% after tailoring). It was already judged on transferable skills, with at
+  // least 2 real pieces of evidence and no missing requirement, so the floor doesn't apply.
+  const floor = via === 'transferable' ? 0 : cvScorer.sentFloor(level);
   // Federal jobs skip this: nothing is sent, the user sees the match % and decides on USAJOBS.
   if (rescored && score < floor && job.source !== 'usajobs' && !job.userPicked) {
     await store.updateJob(job.jobId, { status: 'skipped', cvScore: score, reason: `Not a close enough match (tailored CV matches ${score}%, needs ${floor}%)` });
@@ -198,14 +231,14 @@ export async function scoreJob(job, log) {
 
   // Federal jobs: the user applies on USAJOBS with the resume, so no cover letter, no review step.
   if (job.source === 'usajobs') {
-    await store.updateJob(job.jobId, { status: 'cv_ready', cvPath: paths.saved, cvScore: score, cvName: cv.label || cv.name, cvText: cvText.slice(0, 8000), federal: federal || { fullText: true } });
+    await store.updateJob(job.jobId, { status: 'cv_ready', cvPath: paths.saved, cvScore: score, cvScoreBefore: best.before, step: '', cvName: cv.label || cv.name, cvText: cvText.slice(0, 8000), federal: federal || { fullText: true } });
     log(`✓ Federal resume ready (${score}%): ${jobTitle}`);
     return;
   }
   const coverLetter = coverP ? await coverP : null;
   // "Review before applying" (Search preferences): hold it for the user, as the app does.
   const review = !!((await store.get('settings')) || {}).reviewBeforeApply;
-  await store.updateJob(job.jobId, { status: review ? 'awaiting_review' : 'cv_ready', cvPath: paths.saved, cvScore: score, cvName: cv.label || cv.name, cvText: cvText.slice(0, 8000), ...(coverLetter ? { coverLetter } : {}), ...(changes ? { changes } : {}) });
+  await store.updateJob(job.jobId, { status: review ? 'awaiting_review' : 'cv_ready', cvPath: paths.saved, cvScore: score, cvScoreBefore: best.before, step: '', gate: via, cvName: cv.label || cv.name, cvText: cvText.slice(0, 8000), ...(coverLetter ? { coverLetter } : {}), ...(changes ? { changes } : {}) });
   log(review ? `✓ CV tailored (${score}%), waiting for your review: ${jobTitle}` : `✓ CV tailored (${score}%): ${jobTitle}`);
 }
 

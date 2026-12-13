@@ -201,7 +201,9 @@ const submitPinpoint = (o) => pinpoint.submitPinpoint({ ...o, answerFn: answerRe
 // Manatal (careers-page.com): its own JSON API, no captcha.
 const manatal = require('./manatal_http');
 const submitManatal = (o) => manatal.submitManatal({ ...o, answerFn: answerRecruiteeQuestion });
-const SUBMITTERS = { recruitee: submitRecruitee, ats_recruitee: submitRecruitee, pinpoint: submitPinpoint, ats_pinpoint: submitPinpoint, manatal: submitManatal, ats_manatal: submitManatal };
+// aptrack.co (JobAdder, UK recruitment agencies): one plain form, no captcha, no account.
+const { submitAptrack } = require('./aptrack_http');
+const SUBMITTERS = { aptrack: submitAptrack, ats_aptrack: submitAptrack, recruitee: submitRecruitee, ats_recruitee: submitRecruitee, pinpoint: submitPinpoint, ats_pinpoint: submitPinpoint, manatal: submitManatal, ats_manatal: submitManatal };
 
 // True if this job can be submitted by pure HTTP (no browser).
 // A Recruitee job that requires a video or file answer can never go out unattended:

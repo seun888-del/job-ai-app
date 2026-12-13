@@ -252,14 +252,66 @@ Return ONLY JSON: {"answers":[{"id":<id>,"value":<string or null>}]}`;
 // internet, working hours) get "yes"; anything it can't know comes back null and the job
 // waits for the user. No CV text, no AI: the caller hands the job over instead.
 // Sensitive questions never reach the model (isSensitiveQuestion).
-function recruiteeAsk(job, cvText) {
+// The user's own answers to employer questions (the Dashboard's "answer once" card), keyed by
+// the question's wording with case, punctuation and markup taken out.
+function normQuestion(q) {
+  return String(q || '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').toLowerCase()
+    .replace(/\(required\)|\*/g, ' ').replace(/[^a-z0-9£$%+ ]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+// A saved answer, shaped for this question's kind: true/false for yes/no, an option copied
+// exactly for a choice, the text otherwise. null when it doesn't fit (the AI then sees it as a fact).
+// A number of years ("3", "0") picked against range options ("Less than 1 year", "2-4 years",
+// "5+ years", "None"). Returns the option that contains it, or null.
+function _rangeOption(answer, opts) {
+  const n = Number(String(answer).trim().replace(/\+$/, ''));
+  if (!Number.isFinite(n) || !/^\d+\+?$/.test(String(answer).trim())) return null;
+  for (const o of opts) {
+    const t = String(o.text || '').toLowerCase().replace(/–|—/g, '-');
+    let lo = null, hi = null, m;
+    if ((m = t.match(/(\d+(?:\.\d+)?)\s*(?:-|to)\s*(\d+(?:\.\d+)?)/))) { lo = +m[1]; hi = +m[2]; }
+    else if ((m = t.match(/(\d+)\s*\+|(\d+)\s*(?:years?\s*)?(?:or more|and above|plus)|(?:more than|over|at least)\s*(\d+)/))) { const v = +(m[1] || m[2] || m[3]); lo = /more than|over/.test(t) ? v + 0.001 : v; hi = Infinity; }
+    else if ((m = t.match(/(?:less than|under|fewer than|below)\s*(\d+)/))) { lo = 0; hi = +m[1] - 0.001; }
+    else if (/^\s*(none|no experience|no|0|zero)\b/.test(t)) { lo = 0; hi = 0; }
+    else if ((m = t.match(/^\s*(\d+)\s*(?:years?)?\s*$/))) { lo = hi = +m[1]; }
+    if (lo != null && n >= lo && n <= hi) return o;
+  }
+  return null;
+}
+function savedAnswerFor(q, myAnswers) {
+  const k = normQuestion(q && q.body);
+  const hit = k && (myAnswers || []).find((x) => x && normQuestion(x.q) === k);
+  if (!hit || hit.a == null || String(hit.a).trim() === '') return null;
+  const a = String(hit.a).trim();
+  if (q.kind === 'boolean' || q.kind === 'legal') return /^(yes|y|true)$/i.test(a) ? true : /^(no|n|false)$/i.test(a) ? false : null;
+  const opts = (q.options || []).filter((o) => o && o.text);
+  if (/choice/.test(q.kind) || opts.length) { const o = _rangeOption(a, opts) || _matchOption(a, opts); return o ? o.text : null; }
+  return a;
+}
+// Figures (billing, revenue, targets, deal sizes, placements, team sizes) must be stated by the
+// candidate: a number in a written answer that isn't in the CV or their own answers is dropped.
+// Years of experience may be counted from the CV's job dates, so small year counts are allowed.
+const FIGURE_Q = /billing|revenue|turnover|quota|target|deal size|deal value|commission|placements|fee|budget|headcount|team size|how many (people|staff|hires|placements|clients|accounts)|£|\$|per cent|percent|%/i;
+function _numbersBacked(answer, q, sources) {
+  const nums = String(answer).match(/\d[\d,.]*/g) || [];
+  if (!nums.length) return true;
+  const hay = String(sources || '').replace(/,/g, '');
+  const yearsQ = /year|how long/i.test(q) && !FIGURE_Q.test(q);
+  return nums.every((n) => { const d = n.replace(/,/g, '').replace(/\.$/, ''); return hay.includes(d) || (yearsQ && Number(d) <= 50); });
+}
+
+function recruiteeAsk(job, cvText, myAnswers = []) {
   const cv = String(cvText || '').replace(/\s+\n/g, '\n').slice(0, 6000);
+  const mine = (myAnswers || []).filter((x) => x && x.q && x.a != null && String(x.a).trim() !== '').slice(0, 30);
+  const mineText = mine.map((x) => `- ${String(x.q).replace(/\s+/g, ' ').slice(0, 200)}: ${String(x.a).slice(0, 300)}`).join('\n');
   return async (q) => {
+    // The candidate answered this exact question before: use their words, no AI.
+    const own = savedAnswerFor(q, mine);
+    if (own != null) return own;
     if (!cv || !aiEnabled() || isSensitiveQuestion(q.body)) return null;
     const choice = /choice/.test(q.kind), yesNo = q.kind === 'boolean';
     if (!choice && !yesNo && q.kind !== 'string' && q.kind !== 'text') return null;
     const opts = choice ? (q.options || []).filter((o) => o && o.text) : [];
-    const ck = _key('rq:' + q.kind, q.body + '|' + (job && job.title), opts);
+    const ck = _key('rq:' + q.kind, q.body + '|' + (job && job.title) + '|' + mineText.length, opts);
     let v = _cache.get(ck);
     if (v === undefined) {
       const shape = yesNo ? 'Reply {"answer": true} or {"answer": false}.'
@@ -267,15 +319,17 @@ function recruiteeAsk(job, cvText) {
         : q.kind === 'text' ? 'Reply {"answer": "<2 to 4 sentences in the first person>"}.'
         : 'Reply {"answer": "<a few words or a number>"}.';
       const prompt =
-`You are filling in a job application for the candidate whose CV is below. Answer ONLY from facts in the CV and profile. Rules:
-- Experience, skills, tools, industries, sales or management history, qualifications, licences: say yes / describe them ONLY if the CV shows them. If the CV does not show it, answer false, pick the "none" style option, or for a written answer reply {"answer": null}.
+`You are filling in a job application for the candidate whose CV is below. Answer ONLY from facts in the CV, the profile and the candidate's own answers. Rules:
+- Experience, skills, tools, industries, sales or management history, qualifications, licences: say yes / describe them ONLY if the CV or the candidate's own answers show them. If they do not, answer false, pick the "none" style option, or for a written answer reply {"answer": null}.
 - Practical yes/no questions about the candidate's setup or willingness (own laptop or computer, internet connection, a mobile phone, working hours, working remotely, being self-employed or commission-based): answer true.
-- If the answer needs a fact you cannot know from the CV (device specs, processor, a document they hold, a number not in the CV), reply {"answer": null}.
+- Figures (billing, revenue, targets, quota, deal size, placements, team size, budgets, percentages): use ONLY a figure written in the CV or the candidate's own answers. Never estimate, round, calculate or pick a range for a figure that isn't written there: reply {"answer": null}, also for multiple-choice ranges.
+- Years of experience may be counted from the job dates in the CV.
+- If the answer needs a fact you cannot know (device specs, a document they hold, a number not given), reply {"answer": null}.
 - Never invent employers, years or tools.
 
 PROFILE:
 ${_profileBlock(job)}
-
+${mineText ? `\nTHE CANDIDATE'S OWN ANSWERS TO EARLIER EMPLOYER QUESTIONS:\n${mineText}\n` : ''}
 CV:
 ${cv}
 
@@ -288,6 +342,8 @@ ${shape} Respond with ONLY that JSON.`;
         console.log(`  [AI] question fallback failed: ${(err && err.message) || err}`);
         return null; // not cached: a busy backend shouldn't stick
       }
+      // A figure nobody wrote down: never sent.
+      if (v != null && !yesNo && !_numbersBacked(v, String(q.body || ''), cv + '\n' + mineText)) v = null;
       _cache.set(ck, v);
     }
     if (v == null) return null;
@@ -297,4 +353,4 @@ ${shape} Respond with ONLY that JSON.`;
   };
 }
 
-module.exports = { aiPickOption, aiTextAnswer, aiFillFields, recruiteeAsk, isSensitiveQuestion, aiEnabled, _matchOption };
+module.exports = { aiPickOption, aiTextAnswer, aiFillFields, recruiteeAsk, isSensitiveQuestion, aiEnabled, _matchOption, normQuestion, savedAnswerFor, _numbersBacked };

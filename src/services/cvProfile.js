@@ -82,4 +82,26 @@ ${text.slice(0, 12000)}`;
   return normalise(j);
 }
 
-module.exports = { readCvProfile, normalise };
+// Other jobs this person could apply for now with the skills that carry over ("Add another job type"
+// ideas). Different jobs from the ones they already search for, at their level, never needing a
+// qualification or licence the CV doesn't show. Returns [] when the AI is unavailable.
+async function suggestOtherJobs(text, { have = [], level = '', region = 'uk' } = {}) {
+  if (!text || text.replace(/\s/g, '').length < 120 || !(await llmAvailable())) return [];
+  const where = region === 'us' ? 'the USA' : region === 'ca' ? 'Canada' : 'the UK';
+  const prompt =
+`Suggest up to 8 OTHER jobs this person could realistically apply for now in ${where}, using the skills and experience that carry over from their CV. Return ONLY a JSON object: {"titles":[]}
+Rules: each title is a common job title employers in ${where} really post (2 to 4 words, no company names, no brackets); they must be DIFFERENT jobs from the ones already searched for: ${have.slice(0, 15).join(', ') || 'none'} (not the same job with a different level word); match their level${level ? ` (${level})` : ''}, so no senior, lead or head-of titles unless the CV shows that level; for entry or junior level no manager titles except Account Manager; never a job that needs a qualification, registration or licence the CV doesn't show (e.g. nurse, solicitor, teacher, HGV driver); plain titles a jobseeker would search for, never industry jargon (e.g. "Fee Earner") or a single vague word (e.g. "Consultant"); best fit first.
+
+CV TEXT:
+${text.slice(0, 8000)}`;
+  try {
+    const j = extractJson(await llmChat(prompt, 60000));
+    const junior = /^(entry|junior|graduate)$/i.test(level);
+    return list(j && j.titles, 8).filter((t) => t.trim().split(/\s+/).length >= 2 && t.split(' ').length <= 5
+      && t.trim().split(/\s+/).every((w) => /^[A-Za-z][A-Za-z'-]+$/.test(w)) && !/[()\[\]\/]/.test(t)
+      && !/^(consultant|specialist|coordinator|manager|executive|assistant|advisor|adviser|officer|associate|analyst|fee earner)$/i.test(t.trim())
+      && !(junior && /\bmanager\b/i.test(t) && !/^account manager$/i.test(t.trim())));
+  } catch (_) { return []; }
+}
+
+module.exports = { readCvProfile, normalise, suggestOtherJobs };

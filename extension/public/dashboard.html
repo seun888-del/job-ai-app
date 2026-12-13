@@ -13,24 +13,22 @@
     <div class="topnav-brand"><span class="tn-badge"></span><span class="tn-name">Job<b>AI</b></span></div>
     <ul id="nav" class="topnav-tabs">
       <li data-view="dashboard" class="tab active">Dashboard</li>
-      <li data-view="tailor" class="tab">Tailor</li>
       <li data-view="tracker" class="tab">Tracker</li>
-      <li data-view="analytics" class="tab">Analytics</li>
-      <li data-view="earn" class="tab">Earn more</li>
-      <li data-view="activity" class="tab">Activity</li>
+      <li data-view="tailor" class="tab">Tailor CV</li>
+      <li data-view="settings" class="tab">Settings</li>
     </ul>
     <div class="topnav-right">
-      <div class="setup-menu" id="setup-menu">
-        <button class="setup-label" id="setup-label">Setup <span class="setup-chev">&#9662;</span></button>
+      <!-- Old Setup menu: kept hidden, its items still say which pages (NHS, federal) this person has. -->
+      <div class="setup-menu" id="setup-menu" hidden>
+        <button class="setup-label" id="setup-label" hidden>Setup</button>
         <div class="setup-pop" id="setup-pop">
-          <div class="setup-h">Set up once</div>
           <ul id="nav-setup">
-            <li data-view="personal" class="setup-item"><span class="nav-num">1</span>Personal Details</li>
-            <li data-view="cvs" class="setup-item"><span class="nav-num">2</span>CVs</li>
-            <li data-view="search" class="setup-item"><span class="nav-num">3</span>Search Preferences</li>
-            <li data-view="license" class="setup-item"><span class="nav-num">4</span>License</li>
-            <li data-view="trac-details" class="setup-item"><span class="nav-num">5</span>NHS / Trac details</li>
-            <li data-view="federal-details" class="setup-item" style="display:none"><span class="nav-num">5</span>Federal jobs details</li>
+            <li data-view="personal" class="setup-item">Personal details</li>
+            <li data-view="cvs" class="setup-item">CVs</li>
+            <li data-view="search" class="setup-item">Search preferences</li>
+            <li data-view="license" class="setup-item">Plan &amp; billing</li>
+            <li data-view="trac-details" class="setup-item">NHS / Trac details</li>
+            <li data-view="federal-details" class="setup-item" style="display:none">Federal jobs details</li>
           </ul>
         </div>
       </div>
@@ -38,7 +36,7 @@
       <button class="tn-help" id="tn-help" title="Help">?</button>
     </div>
   </header>
-  <main id="content"></main>
+  <div class="app-body" id="app-body"><nav class="settings-side" id="settings-side" hidden aria-label="Settings"></nav><main id="content"></main></div>
   <footer class="app-footer">Job-AI · Apply to jobs while you sleep</footer>
 
   <button id="asst-fab" title="Ask Job-AI" aria-label="Ask Job-AI">

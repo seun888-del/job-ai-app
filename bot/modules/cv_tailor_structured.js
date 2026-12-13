@@ -763,6 +763,11 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
     corpus: matched.map((k) => [k.term, ...(k.alts || [])].filter(swappable).join(' ')).join('  '),
     matched,
   } : {};
+  // An extra job type the user chose (job_types.js): a different kind of job from their own, so
+  // the summary and bullets lead with transferable skills and never claim the job title.
+  if (opts.transferable) {
+    kw.line = (kw.line || '') + `\nCAREER MOVE: this job is a different kind of role from the candidate's own. Bring forward the real experience that carries over to it (targets, clients, organising, communication and the like). Never say or imply the candidate has worked as a ${jobTitle} or held that job title.`;
+  }
 
   // 1b. Professional summary — natural, recruiter-facing rewrite. The corpus is
   //     the WHOLE CV so the summary may legitimately reference real skills/tools
@@ -802,7 +807,7 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
 // Plain text of a tailored CV object, so it can be scored exactly as the employer will read it.
 function structuredText(t) {
   return [t.subtitle, t.profile, ...(t.strengths || []),
-    ...(t.experience || []).flatMap((j) => [j.title, j.company, ...(j.bullets || [])]),
+    ...(t.experience || []).flatMap((j) => [j.title, j.company, j.summary, ...(j.bullets || [])]),
     ...(t.skills || []).map((s) => `${s.label || ''} ${s.items || ''}`),
     ...(t.education || []).map((e) => Object.values(e || {}).filter((v) => typeof v === 'string').join(' ')),
     ...(t.projects || []).flatMap((p) => [p.title, ...(p.bullets || [])]),
