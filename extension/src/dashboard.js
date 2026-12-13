@@ -785,6 +785,7 @@ async function resumeAfterChromeStart() {
   runningAgents.filter((k) => agents[k]).forEach(runAgent);
   store.log(startupReason === 'closed'
     ? "Job-AI's tab was closed, so it opened again to keep applying. To stop, press Stop applying."
+    : startupReason === 'update' ? 'Job-AI was updated: your agents carry on.'
     : startupOpen ? 'Chrome started: your agents carry on.' : 'Carrying on from last time. To stop, press Stop applying.');
   setTimeout(renderDashboard, 300);
 }

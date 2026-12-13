@@ -68,6 +68,9 @@ chrome.runtime.onInstalled.addListener(async (d) => {
   }
   // Back after an update the dashboard asked for: reopen it so the agents pick up again.
   if (d.reason === 'update' && (await chrome.storage.local.get('resumeAfterUpdate')).resumeAfterUpdate) openDashboard();
+  // Reloaded or updated while agents were running (the tab closed with it): open it again quietly
+  // and carry on, as after a Chrome start.
+  else if (d.reason === 'update') await resumeAfterReload();
 });
 
 // A new version from the Web Store. Left alone, Chrome swaps it in as soon as the extension
@@ -107,9 +110,21 @@ async function reopenIfRunning(info) {
   const { reopenedAt = 0, keepClosed } = await chrome.storage.session.get(['reopenedAt', 'keepClosed']).catch(() => ({}));
   if (keepClosed) return;
   if (Date.now() - reopenedAt < 3 * 60 * 1000) { await chrome.storage.session.set({ keepClosed: true }).catch(() => {}); return; }
+  // Wait a moment first: when the extension itself is reloaded or updated, Chrome closes this tab
+  // and then this background page, and a tab opened in between flashes up and vanishes.
+  await new Promise((r) => setTimeout(r, 2000));
+  if ((await chrome.tabs.query({ url: URL })).length) return;
   const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
   if (!wins.length) return;
   await chrome.storage.session.set({ reopenedAt: Date.now() }).catch(() => {});
   await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'closed' });
   await openDashboard(true);
 }
+
+async function resumeAfterReload() {
+  const { runningAgents, settings } = await chrome.storage.local.get(['runningAgents', 'settings']);
+  if (!(runningAgents || []).length || (settings && settings.openOnStartup === false)) return;
+  await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'update' });
+  await openDashboard(true);
+}
+if (process.env.JOBAI_TEST === '1') globalThis.__jobaiAfterReload = resumeAfterReload;
