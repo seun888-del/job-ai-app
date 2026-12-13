@@ -11,7 +11,7 @@ import { LinkedInAgent } from './agents/linkedin.js';
 import { IndeedAgent } from './agents/indeed.js';
 import { DiceAgent } from './agents/dice.js';
 import { WellfoundAgent } from './agents/wellfound.js';
-import { AtsAgent, feedJobs, fetchJD, fillAndOpen, releaseHeld, answerHeld, skipHeld, loadRecipes, siteOrigins, preflightFormQuestions } from './agents/ats.js';
+import { AtsAgent, feedJobs, fetchJD, fillAndOpen, releaseHeld, answerHeld, skipHeld, loadRecipes, siteOrigins, preflightFormQuestions, NOT_A_QUESTION } from './agents/ats.js';
 import { UsajobsAgent, federalQuestionnaire } from './agents/usajobs.js';
 import { JobBankAgent, jobBankReady, JOBBANK_ORIGINS } from './agents/jobbank.js';
 import { WorkHubAgent, WORKHUB_ORIGINS, APTRACK_ORIGINS } from './agents/workhub.js';
@@ -1360,9 +1360,10 @@ VIEWS.dashboard = async function renderDashboardView() {
     // asked, to answer once. Those jobs are then checked again (never a per-job tap to send).
     const myAns = (await store.get('myAnswers')) || {};
     await loadAqKnown().catch(() => {});
-    const qJobs = all.filter((j) => j.status === 'skipped' && /question your details can't answer/i.test(j.reason || '') && (j.questions || []).length);
+    const qJobs = all.filter((j) => j.status === 'skipped' && /question your details can't answer/i.test(j.reason || '') && (j.questions || []).some((q) => !NOT_A_QUESTION.test(q)));
     const qGroups = {};
-    for (const j of qJobs) for (const q of new Set(j.questions)) { const k = normQuestion(q); if (k && !myAns[k] && !inProfile(q, profile)) (qGroups[k] = qGroups[k] || { q, n: 0 }).n++; }
+    // Uploads and cover letters are Job-AI's job, never a question for the user (also in jobs saved before this was fixed).
+    for (const j of qJobs) for (const q of new Set(j.questions)) { if (NOT_A_QUESTION.test(q)) continue; const k = normQuestion(q); if (k && !myAns[k] && !inProfile(q, profile)) (qGroups[k] = qGroups[k] || { q, n: 0 }).n++; }
     const askQs = Object.entries(qGroups).sort((a, b) => b[1].n - a[1].n).slice(0, 3);
     // Just added a job type: ask from the first blocked job, so its search isn't wasted.
     const newType = jobTypes.typesOf(profile).some((jt) => Date.now() - (Date.parse(jt.addedAt) || 0) < 3600e3);

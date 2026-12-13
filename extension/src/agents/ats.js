@@ -22,9 +22,12 @@ const jobTypes = require('../../../bot/modules/job_types');
 async function myAnswers() { return Object.values((await store.get('myAnswers')) || {}); }
 // Employer questions a job stopped on (text only, at most 8). Address and phone are profile
 // details, fixed on Personal Details, so they aren't asked as questions.
+// Never asked in Quick check: uploads (the CV, a video, a file) and the cover letter, which Job-AI
+// handles itself. A required one of these is a skip reason, not a question for the user.
+export const NOT_A_QUESTION = /\b(attach(ed)?|upload)\b|^\s*(resume|r[eé]sum[eé]|cv|curriculum vitae|cover(ing)? letter)\b|(provide|write|include|send) (us )?(a |your )?cover(ing)? letter|in pdf format|^please provide a summary of your (work experience|certificates and qualifications)/i;
 function openQuestions(qs) {
   return (qs || []).map((q) => String((q && (q.body || q.title || q.label)) || q || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-    .filter((t) => t && t.length < 400 && !/^Your (home address and postcode|phone number)$/.test(t)).slice(0, 8);
+    .filter((t) => t && t.length < 400 && !/^Your (home address and postcode|phone number)$/.test(t) && !NOT_A_QUESTION.test(t)).slice(0, 8);
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const same = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -342,6 +345,7 @@ export class AtsAgent extends SiteAgent {
         const pre = await httpFn({ url: job.url, dryRun: true, applicant: applicantFor(), ask: questionAi.recruiteeAsk(job, cvText, await myAnswers()) }).catch(() => null);
         if (pre && pre.reason === 'closed') { skip('closed'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Job closed' }); continue; }
         if (pre && pre.reason === 'needs_media') { skip('ask for a video or file'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Asks for a video or file upload' }); continue; }
+        if (pre && pre.reason === 'needs_form') { skip('use its own work history form'); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: 'Uses its own work history form' }); continue; }
         // The questions are kept so the Dashboard can ask the user once and check these jobs again.
         if (pre && pre.reason === 'needs_you') { skip("ask a question your details can't answer"); await store.addJob({ ...job, source: this.source, status: 'skipped', reason: "Asks a question your details can't answer", questions: openQuestions(pre.questions) }); continue; }
       }
@@ -454,6 +458,7 @@ export class AtsAgent extends SiteAgent {
       if (r.reason === 'closed') return 'Job closed';
       // A required question the profile can't answer: never guess, hand it over.
       if (r.reason === 'needs_media') return 'Asks for a video or file upload';
+      if (r.reason === 'needs_form') return 'Uses its own work history form';
       if (r.reason === 'needs_you') { await store.updateJob(job.jobId, { questions: openQuestions(r.questions) }); return this.park(job, 'It asked a question your details can\'t answer.', 'question'); }
       // An employer with Pinpoint's captcha switched on: its form goes through the normal filler below.
       // A captcha switched on, or the CV storage not allowed yet (site permission): the normal filler below.

@@ -30,6 +30,10 @@ const { md5Base64 } = require('./pinpoint_http');
 function kindOf(f) {
   const t = String(f.client_field_field_type || f.response_type || '').toLowerCase();
   if (f.field_type === 'resume') return 'resume';
+  // A custom upload slot ("Resume - please attach...", a video): a file, never a text question.
+  if (f.field_type === 'attachment') return 'file';
+  // Manatal's own work history and education sections: lists of entries, not a text answer.
+  if (f.field_type === 'experiences' || f.field_type === 'educations') return 'history';
   if (/file|upload|attachment|video/.test(t)) return 'file';
   if (/bool|checkbox|yes_no/.test(t)) return 'boolean';
   if (/date/.test(t)) return 'date';
@@ -80,7 +84,7 @@ async function submitManatal({ url, applicant = {}, cvPath, coverLetter, dryRun,
   // 3. Answers, before anything is uploaded or sent.
   const name = `${applicant.firstName || ''} ${applicant.lastName || ''}`.trim();
   if (!name || !applicant.email) return { ok: false, reason: 'missing_name_or_email' };
-  const data = {}, open = [], media = [];
+  const data = {}, open = [], media = [], history = [];
   let resumeField = null;
   for (const f of fields) {
     const label = String(f.label || '').replace(/\s+/g, ' ').trim();
@@ -93,7 +97,8 @@ async function submitManatal({ url, applicant = {}, cvPath, coverLetter, dryRun,
       : slug === 'last_name' || /^(last name|surname)$/i.test(label) ? applicant.lastName
       : slug === 'email' || /^e-?mail/i.test(label) ? applicant.email
       : slug === 'phone_number' || /phone|mobile/i.test(label) ? applicant.phone
-      : slug === 'description' || /cover letter/i.test(label) ? (coverLetter || '')
+      // The tailored cover letter is written after this check (dry run), so it counts as answered.
+      : slug === 'description' || /cover(ing)? letter/i.test(label) ? (coverLetter || (dryRun ? 'cover letter' : ''))
       : /linkedin/i.test(label) ? (applicant.linkedin || '')
       : slug === 'address' || /^address$/i.test(label) ? (applicant.address || '')
       : /^(location|city|town|current location|where (do you live|are you based)\??)$/i.test(label) ? (applicant.location || '')
@@ -101,6 +106,7 @@ async function submitManatal({ url, applicant = {}, cvPath, coverLetter, dryRun,
       : undefined;
     if (own !== undefined) { if (own) data[f.id] = own; else if (f.is_required) open.push(label); continue; }
     if (kind === 'file') { if (f.is_required) media.push(label); continue; }
+    if (kind === 'history') { if (f.is_required) history.push(label); continue; }
     const options = (f.client_field_answer_choices || []).map((c) => ({ id: c.id != null ? c.id : c, text: String(c.label || c.value || c.text || c.name || c) }));
     const asked = { id: f.id, kind: kind === 'string' ? 'string' : kind, body: label, open_question_options: options.map((o) => ({ id: o.id, body: o.text })) };
     let a = answerFn ? answerFn(asked, applicant) : { unknown: true };
@@ -118,6 +124,7 @@ async function submitManatal({ url, applicant = {}, cvPath, coverLetter, dryRun,
     data[f.id] = v;
   }
   if (media.length) return { ok: false, reason: 'needs_media', questions: media };
+  if (history.length) return { ok: false, reason: 'needs_form', questions: history };
   if (open.length) return { ok: false, reason: 'needs_you', questions: open };
   if (resumeField && resumeField.is_required && !(cvPath && fs.existsSync(cvPath)) && !dryRun) return { ok: false, reason: 'no_cv' };
   if (dryRun) return { ok: true, dryRun: true, endpoint: formApi, fields: Object.keys(data).length };
