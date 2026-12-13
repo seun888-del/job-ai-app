@@ -217,6 +217,8 @@ tr.row-new td { animation: row-flash 1.6s ease-out; }
 .fj-load { font-size: 13.5px; color: var(--text-faint); }
 .fj-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .fj-actions button { margin: 0; }
+/* Quick check: room between the last answer box and Save. */
+#ask-qs .fj-actions { margin-top: 16px; }
 
 /* First 5 applications: live progress card */
 .first-five-card { border: 2px solid var(--primary); }
