@@ -281,6 +281,17 @@ export class AtsAgent extends SiteAgent {
     if (!(cfg.JOB_SEARCHES || []).length) { this.log('Add search terms on the Setup page to find jobs.'); return; }
     // Only the user's own region (the UK/USA/Canada switch), and only titles that fit their terms.
     await loadRecipes().catch(() => {});
+    // Once (0.5.149): jobs skipped in the last 30 days because of a question, or a Manatal refusal,
+    // are checked again. Job-AI now answers far more questions, so many of them can go out.
+    const st0 = (await store.get('settings')) || {};
+    if (!st0.questionRecheck149 && !prepare) {
+      const since = Date.now() - 30 * 864e5;
+      const again = (x) => x.source === this.source && x.status === 'skipped' && Date.parse(x.updatedAt || x.createdAt || 0) >= since
+        && /^Asks a question your details can't answer|^Skipped: It asked a question|^Skipped: manatal did not accept/i.test(String(x.reason || ''));
+      const n = await store.removeJobs(again).catch(() => 0);
+      await store.patch('settings', { questionRecheck149: new Date().toISOString() });
+      if (n) this.log(`Checking ${n} job(s) again that were skipped for a question. Job-AI can now answer more of them.`);
+    }
     const countries = [cfg.APPLICANT.country === 'United States' ? 'US' : cfg.APPLICANT.country === 'Canada' ? 'CA' : 'GB'];
     const matchers = titleMatch.compile(cfg.JOB_SEARCHES);
     let jobs = [];
