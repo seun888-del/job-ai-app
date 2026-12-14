@@ -514,6 +514,20 @@ async function checkSteps() {
 sendStep('opened');
 checkSteps();
 setInterval(checkSteps, 5 * 60 * 1000);
+// Jobs skipped because the AI couldn't be reached (every provider busy at once) are checked
+// again later instead of lost: 2 hours after the skip, at most twice per job.
+async function requeueAiFailed() {
+  const all = (await store.jobs()) || [];
+  let n = 0;
+  for (const j of all) {
+    if (j.status !== 'skipped' || j.reason !== "Couldn't check how well your CV matches this job") continue;
+    if ((j.aiRequeues || 0) >= 2 || Date.now() - Date.parse(j.updatedAt || 0) < 2 * 3600e3) continue;
+    await store.updateJob(j.jobId, { status: 'pending', reason: '', retryCount: 0, aiRequeues: (j.aiRequeues || 0) + 1 }); n++;
+  }
+  if (n) { store.log(`Checking ${n} job${n > 1 ? 's' : ''} again that the AI couldn't check earlier.`); Object.values(agents).forEach((a) => a.wakeUp && a.wakeUp()); }
+}
+setTimeout(() => requeueAiFailed().catch(() => {}), 60 * 1000);
+setInterval(() => requeueAiFailed().catch(() => {}), 30 * 60 * 1000);
 
 // The first time Start is pressed (before any application), for the time-to-application beacon.
 async function markFirstStart() {
