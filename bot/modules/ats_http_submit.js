@@ -77,9 +77,59 @@ function answerRecruiteeQuestion(q, a = {}) {
     if (/mobile|phone number/.test(body) && (!home.test(body) || livesHome)) return yes(!!a.phone);
     if (/driv(er|ing)['’]?s? licen[cs]e/.test(body) && !/passport/.test(body)) return yes(!!a.drivingLicence);
     if (/passport or driv|driv.* or passport/.test(body) && a.drivingLicence) return yes(true);
+    // Pre-employment checks, hours and getting to work: willingness, so yes.
+    if (/(willing|happy|prepared|consent|agree) to (undergo|undertake|complete|have|take)|pre-?employment (check|screen)|drug (screen|test)/.test(body) && !/(unspent|caution|conviction|failed|have you (ever )?been)/.test(body)) return yes(true);
+    if (/(able|available|willing|happy) to work full[- ]?time|work \d+ hours (a|per) week/.test(body)) return yes(true);
+    if (/(comfortable|able|willing|happy) (with )?(commuting|to commute|to travel to|travelling to|getting to)/.test(body) && !/relocat|abroad|overseas|international/.test(body)) return yes(true);
+    // Reasonable adjustments: no, unless the user told us they have a disability.
+    if (/reasonable adjustment|adjustments? .{0,30}(interview|support|role|workplace)/.test(body) && !/^yes$/i.test(String(a.eeoDisability || ''))) return yes(false);
+    // "Can you provide evidence / documents of your right to work?": from right to work.
+    if (/(evidence|proof|documents?) .{0,40}right to work|right to work .{0,40}(evidence|proof|documents?)/.test(body)) return yes(hasRtW);
+    // Security clearance needs about 5 years living in the UK: from the residence setup answer.
+    if (/(sc|security|bpss|ctc) clearance/.test(body) && /(eligib|able to (obtain|gain|get)|willing)/.test(body) && res5) return yes(res5 !== 'long');
+    if (/referral|referred/.test(body)) return yes(false);
     if (/privacy|consent|data protection|gdpr|i (confirm|agree|accept)|terms/.test(body) || q.kind === 'legal') return yes(true);
     return unknown;
   }
+  // A drop-down that is really Yes/No: answer it as a yes/no question, then pick the option.
+  if (opts.length >= 2 && opts.length <= 3 && opts.every((o) => /^(yes|no|n\/a|prefer not to say)$/i.test(o.text.trim()))) {
+    const b = answerRecruiteeQuestion({ ...q, kind: 'boolean', open_question_options: [] }, a);
+    if (!b.unknown && b.answer != null) { const o = opts.find((x) => (b.answer ? /^yes$/i : /^no$/i).test(x.text.trim())); if (o) return { id: q.id, kind: q.kind, answer: o.text }; }
+  }
+  // Right to work / sponsorship as a multiple choice ("Yes, I have the right to work" /
+  // "No, I will need sponsorship"): the option that says what the profile says.
+  if (opts.length && /right to work|sponsor|visa|work permit|eligib.{0,20}work/.test(body) && !/(which|what) (document|means)|by which means/.test(body)) {
+    const ok = hasRtW && !needsSponsor;
+    const good = opts.find((x) => { const t = x.text.toLowerCase(); return ok ? (/^yes\b|i (have|hold|do not need|don'?t need|will not need|won'?t need)|no sponsorship|without (the need|sponsorship)|british|citizen|settled|indefinite/.test(t) && !/^no\b|will need|require sponsorship|need sponsorship/.test(t))
+      : (/require|need|sponsor/.test(t) && !/not|don'?t|won'?t|without/.test(t)); });
+    const sponsorQ = /(require|need).{0,40}(sponsor|visa)|sponsorship/.test(body) && !/right to work.{0,40}or/.test(body);
+    if (sponsorQ && opts.every((x) => /^(yes|no)\b/i.test(x.text.trim()))) { const o = opts.find((x) => (needsSponsor ? /^yes/i : /^no/i).test(x.text.trim())); if (o) return { id: q.id, kind: q.kind, answer: o.text }; }
+    if (good) return { id: q.id, kind: q.kind, answer: good.text };
+  }
+  // Right to work asked as "which document / by which means / what best describes": British
+  // citizens hold a British passport. Anyone else is asked once (never guessed).
+  if (/right to work|work in the uk|proof of (your )?eligibility/.test(body) && /(which|what) (document|means|best describes|of the following)|by which means|describes your/.test(body)) {
+    const cit = String(a.britishCitizen || '').toLowerCase();
+    if (cit === 'yes') {
+      if (opts.length) { const o = opts.find((x) => /british|uk (passport|citizen|national)|citizen of the (uk|united kingdom)/i.test(x.text)) || opts.find((x) => /passport/i.test(x.text) && !/non|other|foreign|eu\b/i.test(x.text)); if (o) return { id: q.id, kind: q.kind, answer: o.text }; }
+      else if (q.kind === 'string' || q.kind === 'text') return { id: q.id, kind: q.kind, answer: 'British passport' };
+    }
+    return unknown;
+  }
+  // Diversity monitoring, title and age group: the user's own answer where we have one,
+  // otherwise "Prefer not to say" (always an honest answer when the form offers it).
+  if (opts.length && /ethnic|religio|belief|sexual|marital|age (group|bracket|range)|pronoun|\brace\b|socio|caring responsibilit|which (title|of the following (most )?(accurately |best )?describes you)|preferred title|your title|disab/.test(body)) {
+    const dis = String(a.eeoDisability || '').toLowerCase();
+    if (/disab/.test(body) && /^(yes|no)$/.test(dis)) { const o = opts.find((x) => (dis === 'yes' ? /^yes/i : /^no/i).test(x.text.trim())); if (o) return { id: q.id, kind: q.kind, answer: o.text }; }
+    const pns = opts.find((o) => /prefer not|rather not|do not wish|don'?t wish|decline|not to (say|disclose)/i.test(o.text));
+    if (pns) return { id: q.id, kind: q.kind, answer: pns.text };
+  }
+  // "How did you hear about this job?": found online.
+  if (/how did you (hear|find|come across)|where did you (first )?(see|hear|find)/.test(body)) {
+    if (opts.length) { const o = opts.find((x) => /job board|jobs? (site|website)|online|internet|company website|careers? (site|page)/i.test(x.text)) || opts.find((x) => /^other/i.test(x.text.trim())); if (o) return { id: q.id, kind: q.kind, answer: o.text }; }
+    else if (q.kind === 'string' || q.kind === 'text') return { id: q.id, kind: q.kind, answer: 'Online job search' };
+  }
+  if (q.kind !== 'boolean' && /salary/.test(body) && /^(number|numeric|integer)$/.test(q.kind) && a.salaryExpectation) return { id: q.id, kind: q.kind, answer: String(Number(String(a.salaryExpectation).replace(/[^\d.]/g, '')) || '') };
   if (q.kind === 'salary') return a.salaryExpectation ? { id: q.id, kind: 'salary', answer: a.salaryExpectation } : unknown;
   if (/gender|\bsex\b/.test(body) && opts.length) {
     // The profile's own answer (matching "Male" to "M" too), else "Prefer not to say".
@@ -95,6 +145,14 @@ function answerRecruiteeQuestion(q, a = {}) {
     if (/salary|pay expectation/.test(body) && a.salaryExpectation) {
       const yearly = Number(String(a.salaryExpectation).replace(/[^\d.]/g, ''));
       return { id: q.id, kind: q.kind, answer: /month/.test(body) && yearly > 1000 ? String(Math.round(yearly / 12)) : String(a.salaryExpectation) };
+    }
+    if (/referral|referred/.test(body)) return { id: q.id, kind: q.kind, answer: 'No' };
+    if (/(day|contract|hourly) rate/.test(body) && /expect/.test(body)) return { id: q.id, kind: q.kind, answer: 'Open to discussion, in line with the market rate for the role' };
+    if (/adjustment|support would help/.test(body) && !/^yes$/i.test(String(a.eeoDisability || ''))) return { id: q.id, kind: q.kind, answer: 'None required, thank you.' };
+    // Full home address (street, town and postcode), only when the profile has a postcode in it.
+    if (/(home|full|current|postal) address/.test(body) && a.address) {
+      const m = where.match(us ? US_ZIP : UK_POSTCODE);
+      if (m) return { id: q.id, kind: q.kind, answer: where };
     }
     if (/linkedin/.test(body)) return { id: q.id, kind: q.kind, answer: a.linkedin || 'N/A' };
     if (/post\s*code|postal code|zip/.test(body)) {

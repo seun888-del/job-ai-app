@@ -324,6 +324,9 @@ function recruiteeAsk(job, cvText, myAnswers = []) {
 - Practical yes/no questions about the candidate's setup or willingness (own laptop or computer, internet connection, a mobile phone, working hours, working remotely, being self-employed or commission-based): answer true.
 - Figures (billing, revenue, targets, quota, deal size, placements, team size, budgets, percentages): use ONLY a figure written in the CV or the candidate's own answers. Never estimate, round, calculate or pick a range for a figure that isn't written there: reply {"answer": null}, also for multiple-choice ranges.
 - Years of experience may be counted from the job dates in the CV.
+- Written questions asking for an example ("describe a time", "tell us about"), the candidate's motivation, approach or why this company or role: ALWAYS write the answer, 2 to 4 sentences in the first person, built from the duties and roles in the CV and the job title. Keep it general where the CV gives no detail. Never invent employers, figures, tools, qualifications or outcomes that are not in the CV.
+- Languages: the languages in the CV, plus English for a UK or US candidate whose CV is written in English.
+- University or qualification questions: answer from the education in the CV; if the CV has none, reply {"answer": null}.
 - If the answer needs a fact you cannot know (device specs, a document they hold, a number not given), reply {"answer": null}.
 - Never invent employers, years or tools.
 
