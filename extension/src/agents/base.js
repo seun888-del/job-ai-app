@@ -179,7 +179,9 @@ export class SiteAgent {
         const roundEnd = Date.now() + ROUND_MS;
         const ok = await this.signIn().catch((e) => { this.log('Sign-in check failed: ' + e.message); return false; });
         if (globalThis.__jobaiSiteAuth) globalThis.__jobaiSiteAuth(this.source, !!ok);
-        if (!ok) { this.log(`Not signed in. Press "Sign in again" on the ${this.label} card, then it carries on.`); await this.wait(Date.now() + 2 * 60 * 1000); continue; }
+        // Signed out of the site: stop here (no login pages left open). The dashboard asks the user to
+        // sign in, and auto-run starts this agent again once Chrome is signed in.
+        if (!ok) { this.log(`Signed out of ${this.label}. Sign in on the dashboard and Job-AI carries on there.`); this.running = false; break; }
         if (globalThis.__jobaiStep) globalThis.__jobaiStep('site_connected');
         // Applications start going out within minutes of Start: a search that finds a few good
         // jobs stops early (cutShort, Company Sites), those are tailored and sent one by one,

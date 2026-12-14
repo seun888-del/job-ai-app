@@ -187,6 +187,13 @@ async function loadConfig() {
   if (!(await store.get('settings')).region) await setRegion(tzRegion());
   const [license, profile, trac, settings] = await Promise.all([store.get('license'), store.get('profile'), store.get('trac'), store.get('settings')]);
   applyRegionWording(regionOf(settings));
+  // 0.5.150: LinkedIn and Reed are on by default, once for every user (they apply in the user's own
+  // signed-in Chrome). Turning one off in Settings afterwards is kept.
+  if (!settings.sitesOn150) {
+    settings.extraSites = { ...(settings.extraSites || {}), linkedin: true, reed: true };
+    settings.sitesOn150 = new Date().toISOString();
+    await store.patch('settings', { extraSites: settings.extraSites, sitesOn150: settings.sitesOn150 });
+  }
   applyExtraSites(settings);
   globalThis.__jobaiLicense = license.key || '';
   globalThis.__jobaiDevice = await deviceId();
@@ -417,6 +424,8 @@ async function probeSite(site) {
   let win;
   try {
     win = await chrome.windows.create({ url: SITE_AUTH[site].url, state: 'minimized', focused: false });
+    // Remembered, so a check cut short (Job-AI's tab reloaded or closed) is closed next time.
+    chrome.storage.local.get('probeWins').then(({ probeWins }) => chrome.storage.local.set({ probeWins: [...(probeWins || []), win.id].slice(-10) })).catch(() => {});
     const tabId = win.tabs[0].id;
     await tabLoaded(tabId, 25000);
     let ok = false;
@@ -425,9 +434,17 @@ async function probeSite(site) {
     return ok;
   } catch { return null; } finally {
     probing.delete(site);
-    if (win) chrome.windows.remove(win.id).catch(() => {});
+    if (win) {
+      chrome.windows.remove(win.id).catch(() => {});
+      chrome.storage.local.get('probeWins').then(({ probeWins }) => chrome.storage.local.set({ probeWins: (probeWins || []).filter((x) => x !== win.id) })).catch(() => {});
+    }
   }
 }
+// Sign-in check windows left behind by an earlier Job-AI tab: closed when Job-AI opens.
+chrome.storage.local.get('probeWins').then(async ({ probeWins }) => {
+  for (const id of probeWins || []) await chrome.windows.remove(id).catch(() => {});
+  if ((probeWins || []).length) await chrome.storage.local.set({ probeWins: [] });
+}).catch(() => {});
 // The card's Sign in button: open the site, notice when the person is signed in, close
 // the tab and come back to Job-AI. Gives up after 15 minutes or if they close the tab.
 async function signInAndWatch(site, url) {
@@ -540,11 +557,28 @@ async function markFirstStart() {
 }
 // start() resolves when the agent has fully stopped; kept so an update can wait for it.
 // A restart waits for the previous run to finish its step, so two runs never overlap.
+const signLogged = {};
+async function siteReady(key) {
+  const au = (await siteAuthState())[key];
+  if (au && au.ok && Date.now() - au.at < 6 * 3600e3) return true;
+  const ok = (await probeSite(key)) === true;
+  if (!ok && Date.now() - (signLogged[key] || 0) > 6 * 3600e3) {
+    signLogged[key] = Date.now();
+    store.log(`${REMOTE_LABELS[key] || key}: sign in once on the dashboard and Job-AI applies there too.`);
+  }
+  return ok;
+}
 function runAgent(key) {
   if (RETIRED.has(key)) return; // retired sign-in agent: never started from any path
   const a = agents[key]; const prev = a.loop;
   a.wanted = true; // the user asked for it; cleared when it stops (Stop, licence, region change...)
-  a.loop = (async () => { if (prev) await prev.catch(() => {}); return a.start(); })();
+  a.loop = (async () => {
+    if (prev) await prev.catch(() => {});
+    // LinkedIn, Reed and the other sign-in sites only run while Chrome is signed in there:
+    // otherwise they would sit on a login page. The dashboard asks the user to sign in instead.
+    if (SITE_AUTH[key] && !(await siteReady(key))) return;
+    return a.start();
+  })();
   a.loop.finally(() => {
     if (a.started) return;
     if (a.windowClosed && a.wanted) { a.windowClosed = false; setTimeout(() => { if (a.wanted && !a.started) runAgent(key); }, 60 * 1000); return; }
@@ -824,7 +858,13 @@ async function autoRun() {
     const g = await remoteGate();
     if (!licenceActive(g.license) || !(g.cv && g.cv.text)) return;
     const off = (g.settings && g.settings.userStopped) || {};
-    const keys = Object.keys(agents).filter((k) => !RETIRED.has(k) && g.canRun[k] && g.enabled(k) && !off[k] && !agents[k].started && !agents[k].wanted);
+    let keys = Object.keys(agents).filter((k) => !RETIRED.has(k) && g.canRun[k] && g.enabled(k) && !off[k] && !agents[k].started && !agents[k].wanted);
+    const auth = await siteAuthState();
+    for (const k of keys.filter((x) => SITE_AUTH[x])) {
+      const a = auth[k], age = a ? Date.now() - a.at : Infinity;
+      if (!a || (a.ok ? age > 30 * 60 * 1000 : age > 3 * 3600e3)) { const ok = await probeSite(k); if (ok !== null) auth[k] = { ok, at: Date.now() }; }
+    }
+    keys = keys.filter((k) => !SITE_AUTH[k] || (auth[k] && auth[k].ok));
     if (!keys.length) return;
     if (!(await recheckLicence())) return;
     const fresh = !anyRunning();
@@ -1483,8 +1523,12 @@ VIEWS.dashboard = async function renderDashboardView() {
     const anyExtra = Object.values(settings.extraSites || {}).some(Boolean);
     // UK: most Reed jobs take applications through Reed itself (about 7 in 10 in a Dec 2026 check),
     // far more jobs than employer websites give for everyday roles. Offer to connect it once set up.
-    const reedAsk = uk && hasLicence && setupDone.cvs && setupDone.search && !(settings.extraSites || {}).reed
-      && !settings.reedAskDone && !(Date.parse(settings.reedSnoozeUntil || 0) > Date.now());
+    const authNow = await siteAuthState(), snooze = settings.signAskSnooze || {};
+    const signAsk = hasLicence && setupDone.cvs && setupDone.search ? ['reed', 'linkedin'].find((k) => !RETIRED.has(k)
+      && authNow[k] && authNow[k].ok === false && !(Date.parse(snooze[k] || 0) > Date.now())) : null;
+    const SIGN_TEXT = { reed: '<strong>Sign in to Reed.</strong> Most Reed jobs take applications straight through Reed, so Job-AI can send many more. Sign in once (or make a free account) and it applies there every day.',
+      linkedin: '<strong>Sign in to LinkedIn.</strong> Job-AI then applies to LinkedIn Easy Apply jobs for you as well. Sign in once and it carries on by itself.' };
+    const SIGN_URL = { reed: 'https://www.reed.co.uk/account/signin', linkedin: 'https://www.linkedin.com/login' };
     // "New: Job-AI can also apply on ..." waits until the first application has gone out too.
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
     const strictNotice = (await store.get('strictNotice')) === 'show';
@@ -1594,7 +1638,7 @@ VIEWS.dashboard = async function renderDashboardView() {
       ${!realAsk && !askReview && (settings.reviewDone || Date.parse(settings.reviewSnoozeUntil || 0) > Date.now()) && hasLicence && applied.length >= 10 && !settings.inviteSeen ? `<div data-pri="55" class="no-license-banner" id="inv-card"><span><strong>${applied.length} applications sent.</strong> Know someone job hunting? Give them 10 free applications and get a free week yourself.</span><button class="no-license-cta" id="inv-open" type="button">Invite a friend</button><button class="jump-link" id="inv-no" type="button">Not now</button></div>` : ''}
       ${realAsk ? `<div class="no-license-banner" id="real-allow" data-pri="40"><span><strong>Get more applications through.</strong> Allow Job-AI to press Send with a real click. Chrome shows a short "debugging" bar while it sends.</span><button class="no-license-cta" id="real-allow-btn">Allow</button><button class="jump-link" id="real-allow-no" type="button">Not now</button></div>` : ''}
       ${needSite.length ? `<div class="no-license-banner" id="site-allow" data-pri="20"><span><strong>${needSite.length} job${needSite.length > 1 ? 's' : ''} on ${needHosts.length > 1 ? needHosts.length + ' new employer sites' : 'a new employer site'}.</strong> Allow Job-AI to fill application forms on employer websites. You only need to do this once.</span><button class="no-license-cta" id="site-allow-btn">Allow</button></div>` : ''}
-      ${reedAsk ? `<div class="no-license-banner" id="reed-ask" data-pri="25"><span><strong>Apply on Reed too.</strong> Most Reed jobs take applications straight through Reed, so Job-AI can send many more. Sign in to Reed, or make a free account, and Job-AI applies there every day.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="reed-yes">Connect Reed</button><button class="welcome-skip-link" id="reed-no">Not now</button></span></div>` : ''}
+      ${signAsk ? `<div class="no-license-banner" id="sign-ask" data-site="${signAsk}" data-pri="25"><span>${SIGN_TEXT[signAsk]}</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="sign-yes">Sign in to ${signAsk === 'reed' ? 'Reed' : 'LinkedIn'}</button><button class="welcome-skip-link" id="sign-no">Not now</button></span></div>` : ''}
       ${extraNotice ? `<div class="no-license-banner" data-pri="40"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner" data-pri="50"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
       ${offerWider ? `<div class="no-license-banner" data-pri="30"><span>${tooFar.length} jobs this week were skipped as not a close enough match. Include similar roles?</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Include similar roles</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
@@ -1906,19 +1950,18 @@ VIEWS.dashboard = async function renderDashboardView() {
       for (const j of tooFar) await store.updateJob(j.jobId, { status: 'pending', reason: '', retryCount: 0 });
       await loadConfig(); renderDashboard();
     });
-    // Connect Reed: turn the Reed agent on and open Reed's sign-in. Once signed in, auto-run starts it.
-    $('#reed-yes')?.addEventListener('click', async () => {
-      const cur = await store.get('settings');
-      await store.patch('settings', { extraSites: { ...(cur.extraSites || {}), reed: true }, reedAskDone: true });
-      await loadConfig();
-      store.log('Reed is on. Sign in to Reed in the tab that opened (or make a free account), then Job-AI applies there too.');
-      renderDashboard();
-      const ok = await signInAndWatch('reed', 'https://www.reed.co.uk/account/signin');
-      if (ok) { store.log('Signed in to Reed. Job-AI now applies on Reed as well.'); autoRun(); }
+    // Sign in to Reed / LinkedIn: open the site's own sign-in page (Chrome can fill the saved
+    // password). Once signed in, auto-run starts that agent straight away.
+    $('#sign-yes')?.addEventListener('click', async (e) => {
+      const site = $('#sign-ask').dataset.site, label = site === 'reed' ? 'Reed' : 'LinkedIn';
+      e.target.disabled = true; e.target.textContent = 'Waiting for you to sign in…';
+      const ok = await signInAndWatch(site, SIGN_URL[site]);
+      if (ok) { store.log(`Signed in to ${label}. Job-AI now applies on ${label} as well.`); await autoRun(); }
+      if (isDashLike()) renderDashboard();
     });
-    $('#reed-no')?.addEventListener('click', async () => {
-      const cur = await store.get('settings'); const n = (cur.reedAskCount || 0) + 1;
-      await store.patch('settings', n >= 2 ? { reedAskDone: true, reedAskCount: n } : { reedSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString(), reedAskCount: n });
+    $('#sign-no')?.addEventListener('click', async () => {
+      const cur = await store.get('settings'), site = $('#sign-ask').dataset.site;
+      await store.patch('settings', { signAskSnooze: { ...(cur.signAskSnooze || {}), [site]: new Date(Date.now() + 3 * 864e5).toISOString() } });
       renderDashboard();
     });
     $('#extra-yes')?.addEventListener('click', async () => {
