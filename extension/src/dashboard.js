@@ -282,7 +282,9 @@ function applyExtraSites(settings) {
 // extra job sites the user turned on.
 // Federal jobs (USAJOBS): USA users who chose them at setup, the way NHS works in the UK.
 const inRegion = (k, region, nhs = true, fed = true) => !RETIRED.has(k) && !(k === 'trac' && (region !== 'uk' || !nhs)) && !(k === 'usajobs' && (region !== 'us' || !fed));
-const anyRunning = () => Object.values(agents).some((a) => a.started);
+// An agent started but still finishing its first tailored CV (wanted, not yet started) counts as
+// running too, so the page never says "Start applying" while Job-AI is already on it.
+const anyRunning = () => Object.values(agents).some((a) => a.started || a.wanted);
 
 // ── "Nothing sent yet" card ──────────────────────────────────────────────────
 // When the user's own filters are skipping lots of jobs and nothing has gone out, name the
@@ -700,6 +702,7 @@ async function updateBadge() {
 }
 // Company sites on Manatal (careers-page.com) need one extra site permission. Chrome only lets us ask
 // during a click, so the first Start asks once (never again if they say no); more jobs if they allow it.
+const ALL_SITES = 'https://*/*';
 const FAST_SITE_ORIGINS = ['https://www.careers-page.com/*', 'https://api.manatal.com/*', 'https://pinpoint-production.s3.eu-west-2.amazonaws.com/*', 'https://manatal-backend-assets.s3.amazonaws.com/*'];
 let ukUser = false;
 store.get('settings').then((s) => { ukUser = regionOf(s || {}) === 'uk'; }).catch(() => {});
@@ -710,6 +713,9 @@ function askExtraSites() {
     if (!localStorage.getItem('jobai_fast_sites_asked')) { localStorage.setItem('jobai_fast_sites_asked', '1'); ask.push(...FAST_SITE_ORIGINS); }
     // UK recruitment agencies' application page (aptrack.co): asked once, of UK users.
     if (ukUser && !localStorage.getItem('jobai_aptrack_asked')) { localStorage.setItem('jobai_aptrack_asked', '1'); ask.push(...APTRACK_ORIGINS); }
+    // Every employer website, asked once: without it each new employer site waited for its own
+    // Allow tap, and those jobs piled up unsent.
+    if (!localStorage.getItem('jobai_all_sites_asked')) { localStorage.setItem('jobai_all_sites_asked', '1'); ask.push(ALL_SITES); }
     if (ask.length) chrome.permissions.request({ origins: ask }).catch(() => {});
   } catch (_) {}
 }
@@ -747,6 +753,7 @@ function withRelatedTitles(titles) {
 
 async function startAgent(key) {
   if (!(await recheckLicence())) { navigate('license'); return; }
+  await markStopped([key], false);
   runAgent(key);
   setTimeout(renderDashboard, 300);
 }
@@ -796,13 +803,45 @@ async function resumeAfterChromeStart() {
   if (startupOpen) await chrome.storage.local.remove(['startupOpen', 'startupReason']);
   if ((startupOpen && Date.now() - startupOpen > 10 * 60 * 1000) || !(runningAgents || []).length || anyRunning()) return;
   if (!(await recheckLicence()) || anyRunning()) return;
-  runningAgents.filter((k) => agents[k]).forEach(runAgent);
+  // Never carry on with an agent the user stopped (the remembered list can lag behind a Stop).
+  const off = ((await store.get('settings')) || {}).userStopped || {};
+  const carry = runningAgents.filter((k) => agents[k] && !off[k]);
+  if (!carry.length) return;
+  carry.forEach(runAgent);
   store.log(startupReason === 'closed'
     ? "Job-AI's tab was closed, so it opened again to keep applying. To stop, press Stop applying."
     : startupReason === 'update' ? 'Job-AI was updated: your agents carry on.'
     : startupOpen ? 'Chrome started: your agents carry on.' : 'Carrying on from last time. To stop, press Stop applying.');
   setTimeout(renderDashboard, 300);
 }
+// Auto-run: once Job-AI is set up (licence, CV, job titles) it applies by itself, without anyone
+// pressing Start. Agents that end (daily limit, no more jobs, an error) start again on the next
+// check. Only Stop applying turns an agent off, until Start is pressed again (settings.userStopped).
+let autoRunLogged = 0;
+async function autoRun() {
+  try {
+    if (updating) return;
+    const g = await remoteGate();
+    if (!licenceActive(g.license) || !(g.cv && g.cv.text)) return;
+    const off = (g.settings && g.settings.userStopped) || {};
+    const keys = Object.keys(agents).filter((k) => !RETIRED.has(k) && g.canRun[k] && g.enabled(k) && !off[k] && !agents[k].started && !agents[k].wanted);
+    if (!keys.length) return;
+    if (!(await recheckLicence())) return;
+    const fresh = !anyRunning();
+    keys.forEach(runAgent);
+    if (fresh && Date.now() - autoRunLogged > 6 * 3600e3) { autoRunLogged = Date.now(); store.log('Job-AI is applying for you. It keeps going every day until you press Stop applying.'); }
+    setTimeout(renderDashboard, 300);
+  } catch (_) {}
+}
+// Stop applying turns those agents off for auto-run; Start turns them back on.
+async function markStopped(keys, stopped) {
+  const s = (await store.get('settings')) || {};
+  const off = { ...(s.userStopped || {}) };
+  for (const k of keys) { if (stopped) off[k] = new Date().toISOString(); else delete off[k]; }
+  await store.patch('settings', { userStopped: off });
+}
+setTimeout(autoRun, 6000);
+setInterval(autoRun, 5 * 60 * 1000);
 // Leftover Job-AI windows from an earlier run (Chrome restored them after a restart, or the
 // extension updated mid-run): a window whose every page is a job from the user's list (or blank),
 // that this run didn't open and that holds no form still waiting for the user, is closed.
@@ -1550,7 +1589,7 @@ VIEWS.dashboard = async function renderDashboardView() {
       ${strictNotice ? `<div class="no-license-banner" data-pri="30"><span><strong>We widened your match a little.</strong> "Very close matches only" was skipping most jobs, so it's now off. Every job still has to fit your CV.</span><span style="display:flex;gap:8px"><button class="welcome-skip-link" id="strict-ok">OK</button></span></div>` : ''}
       ${!realAsk && !askReview && (settings.reviewDone || Date.parse(settings.reviewSnoozeUntil || 0) > Date.now()) && hasLicence && applied.length >= 10 && !settings.inviteSeen ? `<div data-pri="55" class="no-license-banner" id="inv-card"><span><strong>${applied.length} applications sent.</strong> Know someone job hunting? Give them 10 free applications and get a free week yourself.</span><button class="no-license-cta" id="inv-open" type="button">Invite a friend</button><button class="jump-link" id="inv-no" type="button">Not now</button></div>` : ''}
       ${realAsk ? `<div class="no-license-banner" id="real-allow" data-pri="40"><span><strong>Get more applications through.</strong> Allow Job-AI to press Send with a real click. Chrome shows a short "debugging" bar while it sends.</span><button class="no-license-cta" id="real-allow-btn">Allow</button><button class="jump-link" id="real-allow-no" type="button">Not now</button></div>` : ''}
-      ${needSite.length ? `<div class="no-license-banner" id="site-allow" data-pri="20"><span><strong>${needSite.length} job${needSite.length > 1 ? 's' : ''} on ${needHosts.length > 1 ? needHosts.length + ' new employer sites' : 'a new employer site'}.</strong> Allow Job-AI to fill forms on ${esc(needHosts.slice(0, 3).join(', '))}${needHosts.length > 3 ? ' and more' : ''}.</span><button class="no-license-cta" id="site-allow-btn">Allow</button></div>` : ''}
+      ${needSite.length ? `<div class="no-license-banner" id="site-allow" data-pri="20"><span><strong>${needSite.length} job${needSite.length > 1 ? 's' : ''} on ${needHosts.length > 1 ? needHosts.length + ' new employer sites' : 'a new employer site'}.</strong> Allow Job-AI to fill application forms on employer websites. You only need to do this once.</span><button class="no-license-cta" id="site-allow-btn">Allow</button></div>` : ''}
       ${extraNotice ? `<div class="no-license-banner" data-pri="40"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner" data-pri="50"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
       ${offerWider ? `<div class="no-license-banner" data-pri="30"><span>${tooFar.length} jobs this week were skipped as not a close enough match. Include similar roles?</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Include similar roles</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
@@ -1670,14 +1709,15 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#uc-copy')?.addEventListener('click', () => showUcLog(ucPending));
     $('#wsl-open')?.addEventListener('click', () => showWorkSearchLog(all.filter((j) => j.status === 'applied')));
     $('#recent-clear')?.addEventListener('click', async () => { await store.patch('settings', { recentClearedAt: new Date().toISOString() }); renderDashboard(); });
-    $$('.stop').forEach((b) => b.addEventListener('click', () => { agents[b.dataset.bot].stop(); renderDashboard(); }));
+    $$('.stop').forEach((b) => b.addEventListener('click', async () => { agents[b.dataset.bot].stop(); await markStopped([b.dataset.bot], true); renderDashboard(); }));
     $('#start-all')?.addEventListener('click', async () => {
       askExtraSites(); // must be asked inside the click, before anything waits
       if (!(await recheckLicence())) { navigate('license'); return; }
+      await markStopped(Object.keys(agents), false);
       for (const k of Object.keys(agents)) if (canRun[k] && enabled(k) && !agents[k].started) runAgent(k);
       setTimeout(renderDashboard, 300);
     });
-    $('#stop-all')?.addEventListener('click', () => { Object.values(agents).forEach((a) => a.stop()); renderDashboard(); });
+    $('#stop-all')?.addEventListener('click', async () => { Object.values(agents).forEach((a) => a.stop()); await markStopped(Object.keys(agents), true); renderDashboard(); });
     $('#fw-start')?.addEventListener('click', () => $('#start-all').click());
     if ($('#fw-count')) firstWinCount(region).then((n) => {
       const h = $('#fw-count'); if (!h) return;
@@ -1894,9 +1934,9 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#inv-no')?.addEventListener('click', async () => { await store.patch('settings', { inviteSeen: true }); renderDashboard(); });
     $('#real-allow-no')?.addEventListener('click', async () => { await store.patch('settings', { realClicksAsked: true }); renderDashboard(); });
     $('#site-allow-btn')?.addEventListener('click', async () => {
-      const origins = [...new Set(needSite.flatMap((j) => siteOrigins(j.url)))].slice(0, 60);
+      // All employer sites at once, so this card doesn't come back for every new employer.
       let ok = false;
-      try { ok = await chrome.permissions.request({ origins }); } catch (_) { ok = false; }
+      try { ok = await chrome.permissions.request({ origins: [ALL_SITES] }); } catch (_) { ok = false; }
       if (!ok) { store.log('Employer sites not allowed. Those jobs stay waiting.'); renderDashboard(); return; }
       const allowed = new Set(needSite.map((j) => j.jobId));
       await store.removeJobs((j) => allowed.has(j.jobId));
@@ -4148,8 +4188,9 @@ async function remoteRun(c) {
   }
   const keys = c.cmd === 'start' || c.cmd === 'stop' ? [c.agent].filter((k) => agents[k]) : Object.keys(agents);
   if (!keys.length) return { ok: false, message: 'That agent is not in this browser.' };
-  if (c.cmd === 'stop' || c.cmd === 'stop_all') { keys.forEach((k) => agents[k].stop()); setTimeout(renderDashboard, 300); return { ok: true }; }
+  if (c.cmd === 'stop' || c.cmd === 'stop_all') { keys.forEach((k) => agents[k].stop()); await markStopped(keys, true); setTimeout(renderDashboard, 300); return { ok: true }; }
   if (!(await recheckLicence())) return { ok: false, message: 'Your Job-AI access has ended. Subscribe to keep applying.' };
+  await markStopped(keys, false);
   if ((await store.capUsed()) >= cfg.MAX_APPLICATIONS_PER_DAY) return { ok: false, message: cfg.MOVE.on && (await store.monthLeft()) <= 0 ? "This month's limit for Only move for more money is reached." : `Today's limit of ${cfg.MAX_APPLICATIONS_PER_DAY} applications is already reached.` };
   const g = await remoteGate();
   const todo = keys.filter((k) => !agents[k].started && g.canRun[k] && (c.cmd === 'start' || g.enabled(k)));

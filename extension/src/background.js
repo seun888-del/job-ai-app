@@ -31,13 +31,21 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, reply) => {
 });
 // "Open when Chrome starts" (dashboard, This computer): open the dashboard in the background and
 // tell it Chrome has just started, so it carries on with the agents that were running.
-// On unless the user turned it off. Left unset, it only opens when agents were running as Chrome
-// closed (most people close Chrome at night and never reopened Job-AI, so nothing was sent).
+// On unless the user turned it off. Left unset, it opens when agents were running as Chrome closed,
+// or when Job-AI is set up and the user hasn't pressed Stop (most people close Chrome at night and
+// never reopened Job-AI, so nothing was sent).
+// Remembered running agents, minus any the user stopped with Stop applying (the list can lag).
+const notStopped = (list, settings) => (list || []).filter((k) => !((settings && settings.userStopped) || {})[k]);
 async function onChromeStart() {
-  const { settings, runningAgents } = await chrome.storage.local.get(['settings', 'runningAgents']);
+  const { settings, runningAgents, license, cv } = await chrome.storage.local.get(['settings', 'runningAgents', 'license', 'cv']);
   const on = settings && settings.openOnStartup;
   if (!settings || on === false) return;
-  if (on !== true && !(runningAgents || []).length) return;
+  // Set up and not stopped by the user: Job-AI opens and applies by itself (auto-run).
+  const l = license || {};
+  const active = !!(l.key && ['trial', 'active'].includes(l.status) && (!l.expiresAt || new Date(l.expiresAt) > new Date()));
+  const stopped = settings.userStopped || {};
+  const autoRun = active && !!(cv && cv.text) && !stopped.ats;
+  if (on !== true && !notStopped(runningAgents, settings).length && !autoRun) return;
   await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'chrome' });
   await openDashboard(true);
   // Chrome can restore the pinned Job-AI tab before the extension is ready, leaving an error page
@@ -105,7 +113,7 @@ chrome.tabs.onRemoved.addListener(async (tabId, info) => {
 async function reopenIfRunning(info) {
   if (!info || info.isWindowClosing) return;
   const { runningAgents, settings, updatePending, resumeAfterUpdate } = await chrome.storage.local.get(['runningAgents', 'settings', 'updatePending', 'resumeAfterUpdate']);
-  if (!(runningAgents || []).length || updatePending || resumeAfterUpdate) return;
+  if (!notStopped(runningAgents, settings).length || updatePending || resumeAfterUpdate) return;
   if (settings && settings.openOnStartup === false) return;
   const { reopenedAt = 0, keepClosed } = await chrome.storage.session.get(['reopenedAt', 'keepClosed']).catch(() => ({}));
   if (keepClosed) return;
@@ -123,7 +131,7 @@ async function reopenIfRunning(info) {
 
 async function resumeAfterReload() {
   const { runningAgents, settings } = await chrome.storage.local.get(['runningAgents', 'settings']);
-  if (!(runningAgents || []).length || (settings && settings.openOnStartup === false)) return;
+  if (!notStopped(runningAgents, settings).length || (settings && settings.openOnStartup === false)) return;
   await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'update' });
   await openDashboard(true);
 }
