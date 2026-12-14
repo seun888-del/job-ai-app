@@ -1481,6 +1481,10 @@ VIEWS.dashboard = async function renderDashboardView() {
     const weekAgo = Date.now() - 7 * 864e5;
     const tooFar = all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && Date.parse(j.updatedAt || 0) >= weekAgo);
     const anyExtra = Object.values(settings.extraSites || {}).some(Boolean);
+    // UK: most Reed jobs take applications through Reed itself (about 7 in 10 in a Dec 2026 check),
+    // far more jobs than employer websites give for everyday roles. Offer to connect it once set up.
+    const reedAsk = uk && hasLicence && setupDone.cvs && setupDone.search && !(settings.extraSites || {}).reed
+      && !settings.reedAskDone && !(Date.parse(settings.reedSnoozeUntil || 0) > Date.now());
     // "New: Job-AI can also apply on ..." waits until the first application has gone out too.
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
     const strictNotice = (await store.get('strictNotice')) === 'show';
@@ -1590,6 +1594,7 @@ VIEWS.dashboard = async function renderDashboardView() {
       ${!realAsk && !askReview && (settings.reviewDone || Date.parse(settings.reviewSnoozeUntil || 0) > Date.now()) && hasLicence && applied.length >= 10 && !settings.inviteSeen ? `<div data-pri="55" class="no-license-banner" id="inv-card"><span><strong>${applied.length} applications sent.</strong> Know someone job hunting? Give them 10 free applications and get a free week yourself.</span><button class="no-license-cta" id="inv-open" type="button">Invite a friend</button><button class="jump-link" id="inv-no" type="button">Not now</button></div>` : ''}
       ${realAsk ? `<div class="no-license-banner" id="real-allow" data-pri="40"><span><strong>Get more applications through.</strong> Allow Job-AI to press Send with a real click. Chrome shows a short "debugging" bar while it sends.</span><button class="no-license-cta" id="real-allow-btn">Allow</button><button class="jump-link" id="real-allow-no" type="button">Not now</button></div>` : ''}
       ${needSite.length ? `<div class="no-license-banner" id="site-allow" data-pri="20"><span><strong>${needSite.length} job${needSite.length > 1 ? 's' : ''} on ${needHosts.length > 1 ? needHosts.length + ' new employer sites' : 'a new employer site'}.</strong> Allow Job-AI to fill application forms on employer websites. You only need to do this once.</span><button class="no-license-cta" id="site-allow-btn">Allow</button></div>` : ''}
+      ${reedAsk ? `<div class="no-license-banner" id="reed-ask" data-pri="25"><span><strong>Apply on Reed too.</strong> Most Reed jobs take applications straight through Reed, so Job-AI can send many more. Sign in to Reed, or make a free account, and Job-AI applies there every day.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="reed-yes">Connect Reed</button><button class="welcome-skip-link" id="reed-no">Not now</button></span></div>` : ''}
       ${extraNotice ? `<div class="no-license-banner" data-pri="40"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner" data-pri="50"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
       ${offerWider ? `<div class="no-license-banner" data-pri="30"><span>${tooFar.length} jobs this week were skipped as not a close enough match. Include similar roles?</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Include similar roles</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
@@ -1900,6 +1905,21 @@ VIEWS.dashboard = async function renderDashboardView() {
       await store.patch('profile', { matchLevel: 'wide', minScore: null });
       for (const j of tooFar) await store.updateJob(j.jobId, { status: 'pending', reason: '', retryCount: 0 });
       await loadConfig(); renderDashboard();
+    });
+    // Connect Reed: turn the Reed agent on and open Reed's sign-in. Once signed in, auto-run starts it.
+    $('#reed-yes')?.addEventListener('click', async () => {
+      const cur = await store.get('settings');
+      await store.patch('settings', { extraSites: { ...(cur.extraSites || {}), reed: true }, reedAskDone: true });
+      await loadConfig();
+      store.log('Reed is on. Sign in to Reed in the tab that opened (or make a free account), then Job-AI applies there too.');
+      renderDashboard();
+      const ok = await signInAndWatch('reed', 'https://www.reed.co.uk/account/signin');
+      if (ok) { store.log('Signed in to Reed. Job-AI now applies on Reed as well.'); autoRun(); }
+    });
+    $('#reed-no')?.addEventListener('click', async () => {
+      const cur = await store.get('settings'); const n = (cur.reedAskCount || 0) + 1;
+      await store.patch('settings', n >= 2 ? { reedAskDone: true, reedAskCount: n } : { reedSnoozeUntil: new Date(Date.now() + 7 * 864e5).toISOString(), reedAskCount: n });
+      renderDashboard();
     });
     $('#extra-yes')?.addEventListener('click', async () => {
       await store.set('extraNotice', 'done');
