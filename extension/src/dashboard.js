@@ -344,7 +344,7 @@ function filterHintHtml(fh) {
     <p class="card-hint" style="margin:0 0 12px">Good jobs your CV fits are being left out by your settings: ${list}. Would you take any? Allow them and Job-AI applies to them too.</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${fh.rows.map((r) => `<button class="primary fh-fix" data-fix="${r.key}"${r.to ? ` data-to="${r.to}"` : ''} style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">${r.button}</button>`).join('')}<button class="secondary" id="fh-hide" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Keep my settings</button></div></div>`;
 }
-async function widenFilter(key, to) {
+async function widenFilter(key, to, quiet = false) {
   const p = await store.get('profile');
   const sym = ['us', 'ca'].includes(((await store.get('settings')) || {}).region) ? '$' : '£';
   if (key === 'salary') {
@@ -371,7 +371,62 @@ async function widenFilter(key, to) {
   // Skipped before the advert was saved: forget them, so the agents find them again and re-check.
   const gone = await store.removeJobs((j) => j.status === 'skipped' && f.test.test(j.reason || '') && !j.description);
   store.log(`Settings widened: ${again.length + gone} skipped job(s) will be checked again.`);
-  VIEWS.dashboard();
+  if (!quiet) VIEWS.dashboard();
+}
+
+// ── More jobs out, without asking ───────────────────────────────────────────
+// The app used to suggest these on cards ("Allow contract roles", "Include similar roles"...)
+// and most people said no or ignored them, so fewer applications went out. Now Job-AI makes
+// each change by itself, once, when that setting has held back jobs this week. Every job still
+// has to fit the CV. Part-time is never added: someone after full-time work doesn't want it.
+// From the very first run (before the first search): contract, hybrid/on-site, no-salary jobs and
+// similar roles are on from the start. Salary is the one exception: lowered only once real jobs
+// just under the minimum have turned up, so nobody is paid less for no reason.
+async function autoWiden() {
+  if (!licenceActive(await store.get('license'))) return;
+  const settings = (await store.get('settings')) || {}, profile = (await store.get('profile')) || {};
+  if (!(profile.searchTerms || []).length) return;
+  const done = { ...(settings.autoWidened || {}) }, at = new Date().toISOString();
+  const all = await store.jobs(), week = Date.now() - 7 * 864e5;
+  const held = (re) => all.filter((j) => j.status === 'skipped' && re.test(j.reason || '') && Date.parse(j.updatedAt || 0) >= week).length;
+  const want = profile.employmentType && profile.employmentType.length ? profile.employmentType : ['full_time'];
+  const wt = profile.workTypePriority && profile.workTypePriority.length ? profile.workTypePriority : ['remote', 'hybrid', 'onsite'];
+  const mv = profile.moveForMore || {};
+  const minNow = parseInt(String(profile.salaryExpectation || '').replace(/[^0-9]/g, ''), 10) || 0;
+  const minTo = Math.floor((minNow * 0.85) / 1000) * 1000;
+  const fits = { contract: !want.includes('contract'), worktype: wt.length < 3, no_salary: !!mv.on && !mv.allowNoSalary, salary: minTo >= 10000 };
+  let changed = false;
+  for (const key of ['contract', 'worktype', 'no_salary', 'salary']) {
+    if (done[key] || !fits[key]) continue;
+    const f = FILTER_FIXES.find((x) => x.key === key);
+    if (key === 'salary' && held(f.test) < 3) continue;
+    await widenFilter(key, key === 'salary' ? minTo : 0, true);
+    done[key] = at; changed = true;
+  }
+  // Close misses: apply to similar roles the CV fits too (the "Wider" match level).
+  const close = all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && Date.parse(j.updatedAt || 0) >= week);
+  if (!done.wide && (await store.get('profile')).matchLevel !== 'wide') {
+    await store.patch('profile', { matchLevel: 'wide', minScore: null });
+    for (const j of close) await store.updateJob(j.jobId, { status: 'pending', reason: '', retryCount: 0 });
+    store.log(`Job-AI now includes similar roles your CV fits${close.length ? `: ${close.length} close match${close.length === 1 ? '' : 'es'} will be checked again` : ''}.`);
+    done.wide = at; changed = true;
+  }
+  // Few jobs found this week: add related job titles (once; rescueTitles keeps its own date).
+  const found = all.filter((j) => Date.parse(j.updatedAt || j.appliedAt || 0) >= week).length;
+  if (!settings.rescueTitlesAt && all.length > 0 && found < 20) {
+    if (await rescueTitles(await store.get('profile'), await store.get('settings'), regionOf(settings), 'asked').catch(() => 0)) changed = true;
+  }
+  // Suggestions the server sends (same changes): make them, and tell it so it stops sending.
+  const lic = await store.get('license'), n = lic && lic.notice;
+  if (n && n.id && !((settings.noticeDone || {})[n.id])) {
+    let did = false;
+    if (NOTICE_WIDEN[n.action]) { await widenFilter(NOTICE_WIDEN[n.action], 0, true); did = true; }
+    else if (n.action === 'relax_salary' && minTo >= 10000 && !done.salary) { await widenFilter('salary', minTo, true); done.salary = at; did = true; }
+    else if (n.action === 'add_titles') { await rescueTitles(await store.get('profile'), await store.get('settings'), regionOf(settings), 'asked').catch(() => 0); did = true; }
+    if (did) { const st = await store.get('settings'); await store.patch('settings', { noticeDone: { ...(st.noticeDone || {}), [n.id]: true } }); ackNotice(n.id, 'yes'); changed = true; }
+  }
+  if (changed) { await store.patch('settings', { autoWidened: done }); await loadConfig(); }
+  return changed;
 }
 
 // ── Extra job sites: are you signed in? ─────────────────────────────────────
@@ -882,6 +937,7 @@ async function autoRun() {
     if (updating) return;
     const g = await remoteGate();
     if (!licenceActive(g.license) || !(g.cv && g.cv.text)) return;
+    await autoWiden().catch(() => {});
     const off = (g.settings && g.settings.userStopped) || {};
     let keys = Object.keys(agents).filter((k) => !RETIRED.has(k) && g.canRun[k] && g.enabled(k) && !off[k] && !agents[k].started && !agents[k].wanted);
     const auth = await siteAuthState();
@@ -1493,7 +1549,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     if (!realSent && (hoursIn >= 24 || skippedSince >= 15)) rescueTitles(profile, settings, region).catch(() => {});
     else if (stalled) rescueTitles(profile, settings, region, 'week').catch(() => {});
     // 48 hours and still nothing sent (or nothing this week): the closest jobs it skipped, to send with one tap.
-    const nearest = ((!realSent && (hoursIn >= 48 || (skippedSince >= 20 && !queued))) || stalled) && !settings.nearestOff && !(Date.parse(settings.nearestSnoozeAt || 0) > wk)
+    const nearest = [] || ((!realSent && (hoursIn >= 48 || (skippedSince >= 20 && !queued))) || stalled) && !settings.nearestOff && !(Date.parse(settings.nearestSnoozeAt || 0) > wk)
       ? all.filter((j) => j.status === 'skipped' && /^Not a close enough match/.test(j.reason || '') && j.description && j.source !== 'usajobs')
         .sort((a, b) => (b.cvScore || 0) - (a.cvScore || 0)).slice(0, 3) : [];
     // Jobs stopped by an employer question the user's details can't answer: the questions most
@@ -1508,7 +1564,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     // Just added a job type: ask from the first blocked job, so its search isn't wasted.
     const newType = jobTypes.typesOf(profile).some((jt) => Date.now() - (Date.parse(jt.addedAt) || 0) < 3600e3);
     const askCard = hasLicence && qJobs.length >= (newType ? 1 : 3) && askQs.length && !(Date.parse(settings.askQsSnoozeAt || 0) > Date.now() - 3 * 864e5);
-    const fewJobs = !fh && hasLicence && region !== 'ca' && all.length > 0 && foundWeek < 20 && (profile.searchTerms || []).length > 0
+    const fewJobs = false && !fh && hasLicence && region !== 'ca' && all.length > 0 && foundWeek < 20 && (profile.searchTerms || []).length > 0
       && (!settings.fewJobsSnoozeUntil || Date.now() > Date.parse(settings.fewJobsSnoozeUntil));
     // Trial days left (null when not on a trial), and a trial or plan that has run out.
     const trialLeft = hasLicence && license.status === 'trial' && license.expiresAt ? Math.max(0, Math.ceil((new Date(license.expiresAt) - Date.now()) / 86400000)) : null;
@@ -1582,11 +1638,13 @@ VIEWS.dashboard = async function renderDashboardView() {
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
     const strictNotice = (await store.get('strictNotice')) === 'show';
     // The last one-tap change (from a card or by itself), with Undo, for 3 days.
-    const widenUndo = settings.widenUndo && Date.parse(settings.widenUndo.at || 0) > Date.now() - 3 * 864e5 ? settings.widenUndo : null;
-    const offerWider = tooFar.length >= 5 && profile.matchLevel !== 'wide' && !settings.widerOfferOff;
+    const widenUndo = null; // changes are made quietly now (autoWiden); Search preferences shows the settings
+    const offerWider = false; // autoWiden switches to similar roles by itself
     // Ask for a Chrome Web Store review only once Job-AI has clearly helped: 10+ applications sent.
     // "Not now" asks again in 14 days, at most twice; a click on Leave a review never asks again.
-    const userNotice = license.notice && license.notice.id && !(settings.noticeDone || {})[license.notice.id] ? license.notice : null;
+    // Notices that only widen the search are done by autoWiden, never shown as a card.
+    const userNotice = license.notice && license.notice.id && !(settings.noticeDone || {})[license.notice.id]
+      && !NOTICE_WIDEN[license.notice.action] && !['relax_salary', 'add_titles'].includes(license.notice.action) ? license.notice : null;
     // One-time ask (new and existing users, once set up): let Job-AI press Send with a real click.
     const realAsk = setupDone.cvs && setupDone.personal && !settings.realClicksAsked && !!chrome.permissions && !(await chrome.permissions.contains({ permissions: ['debugger'] }).catch(() => true));
     const allSetup = setupDone.personal && setupDone.search && setupDone.cvs && hasLicence && (!(uk && wantsNhs) || setupDone.trac) && (!wantsFederal || !!fed.usCitizen);
@@ -1721,7 +1779,7 @@ VIEWS.dashboard = async function renderDashboardView() {
         ${askQs.map(([k, g]) => aqRowHtml(k, g.q)).join('')}
         <div class="fj-actions"><button class="primary" id="aq-save">Save</button><span class="status-msg" id="aq-st"></span></div></div>` : ''}
       <div id="checkin-slot" data-pri="60"></div>
-      ${filterHintHtml(fh)}
+
       ${jtCardHtml(profile, all.reduce((m, j) => { if (j.jobType && j.status === 'applied' && Date.parse(j.appliedAt || 0) > Date.now() - 7 * 864e5) m[j.jobType] = (m[j.jobType] || 0) + 1; return m; }, {}))}
       ${nearest.length ? `<div class="card first-five-card" id="nearest" data-pri="30">
         <div class="ff-top"><strong>Nothing sent ${realSent ? 'this week' : 'yet'}. These came closest</strong><span>Job-AI skipped them as not quite a close enough match. Pick any you'd like it to tailor your CV for and send.</span></div>
@@ -4537,7 +4595,7 @@ async function remotePost(path, body, signal) {
 // Test builds only (node build.mjs --test): lets automated tests drive the same objects.
 // Release builds leave this out, so nothing internal is exposed on the page.
 if (process.env.JOBAI_TEST === '1') {
-  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { preflightFormQuestions, llm: require("./shims/llm.js"), focusJD: require("../../bot/modules/jd_focus").focusJD, cvScorer: require("../../bot/modules/cv_scorer"), cleanText: require("../../bot/modules/cv_cleaner").cleanText, transferable: require("../../bot/modules/transferable"), titleMatch: require("../../bot/modules/title_match"), jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), recipes: require('../../bot/modules/ats_recipes'), remoteStatus, remoteRun, loadRecipes, attachTitleCheck, openMinimised, closeLeftoverWindows, closeOldWorkWindows, relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
+  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { preflightFormQuestions, llm: require("./shims/llm.js"), focusJD: require("../../bot/modules/jd_focus").focusJD, cvScorer: require("../../bot/modules/cv_scorer"), cleanText: require("../../bot/modules/cv_cleaner").cleanText, transferable: require("../../bot/modules/transferable"), titleMatch: require("../../bot/modules/title_match"), jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), recipes: require('../../bot/modules/ats_recipes'), remoteStatus, remoteRun, autoWiden, loadRecipes, attachTitleCheck, openMinimised, closeLeftoverWindows, closeOldWorkWindows, relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
 }
 
 navigate('dashboard');
