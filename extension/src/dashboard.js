@@ -825,13 +825,18 @@ async function applyPendingUpdate() {
   const wasRunning = Object.keys(agents).filter((k) => agents[k].started);
   if (wasRunning.length) store.log(`Job-AI ${updatePending} is ready. Finishing the current step, then updating.`);
   Object.values(agents).forEach((a) => a.stop());
-  await Promise.all(Object.values(agents).map((a) => a.loop).filter(Boolean));
+  // Wait for the current step, but never more than 3 minutes: a stuck page must not block updates.
+  await Promise.race([Promise.all(Object.values(agents).map((a) => a.loop).filter(Boolean)), new Promise((r) => setTimeout(r, 3 * 60 * 1000))]);
   await chrome.storage.local.set({ resumeAfterUpdate: { agents: wasRunning, at: Date.now() } });
   await chrome.storage.local.remove('updatePending');
   chrome.runtime.reload();
 }
 chrome.storage.onChanged.addListener((c, area) => { if (area === 'local' && c.updatePending && c.updatePending.newValue) applyPendingUpdate(); });
 applyPendingUpdate();
+// Ask the Web Store for a new version every 2 hours (Chrome on its own can take much longer).
+const checkForUpdate = () => { try { chrome.runtime.requestUpdateCheck(() => void chrome.runtime.lastError); } catch (_) {} };
+setTimeout(checkForUpdate, 60 * 1000);
+setInterval(checkForUpdate, 2 * 3600 * 1000);
 
 // ── This computer: keep awake while agents run, open when Chrome starts ──────────
 // Keep awake is on unless the user turns it off. The agents running right now are remembered
