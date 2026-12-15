@@ -4408,6 +4408,16 @@ async function remoteRun(c) {
     }
     return { ok: true };
   }
+  // The server asks for the newest version (it sends this only to versions that know it). With
+  // restart, Job-AI also restarts cleanly when there is no update: that frees a stuck agent.
+  if (c.cmd === 'update_now') {
+    let r = null; try { r = await chrome.runtime.requestUpdateCheck(); } catch (_) {}
+    if (r && r.status === 'update_available') { await chrome.storage.local.set({ updatePending: r.version || 'new' }); return { ok: true, message: 'Updating to ' + (r.version || 'the new version') }; }
+    if (p.restart) { await chrome.storage.local.set({ updatePending: chrome.runtime.getManifest().version }); return { ok: true, message: 'Restarting' }; }
+    return { ok: true, message: (r && r.status) || 'checked' };
+  }
+  // Anything else unknown does nothing (older versions treated it as Start all).
+  if (!['start', 'stop', 'start_all', 'stop_all'].includes(c.cmd)) return { ok: false, message: 'Unknown command.' };
   const keys = c.cmd === 'start' || c.cmd === 'stop' ? [c.agent].filter((k) => agents[k]) : Object.keys(agents);
   if (!keys.length) return { ok: false, message: 'That agent is not in this browser.' };
   if (c.cmd === 'stop' || c.cmd === 'stop_all') { keys.forEach((k) => agents[k].stop()); await markStopped(keys, true); setTimeout(renderDashboard, 300); return { ok: true }; }
@@ -4529,7 +4539,7 @@ async function remotePost(path, body, signal) {
 // Test builds only (node build.mjs --test): lets automated tests drive the same objects.
 // Release builds leave this out, so nothing internal is exposed on the page.
 if (process.env.JOBAI_TEST === '1') {
-  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { preflightFormQuestions, llm: require("./shims/llm.js"), focusJD: require("../../bot/modules/jd_focus").focusJD, cvScorer: require("../../bot/modules/cv_scorer"), cleanText: require("../../bot/modules/cv_cleaner").cleanText, transferable: require("../../bot/modules/transferable"), titleMatch: require("../../bot/modules/title_match"), jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), recipes: require('../../bot/modules/ats_recipes'), remoteStatus, loadRecipes, attachTitleCheck, openMinimised, closeLeftoverWindows, closeOldWorkWindows, relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
+  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { preflightFormQuestions, llm: require("./shims/llm.js"), focusJD: require("../../bot/modules/jd_focus").focusJD, cvScorer: require("../../bot/modules/cv_scorer"), cleanText: require("../../bot/modules/cv_cleaner").cleanText, transferable: require("../../bot/modules/transferable"), titleMatch: require("../../bot/modules/title_match"), jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), recipes: require('../../bot/modules/ats_recipes'), remoteStatus, remoteRun, loadRecipes, attachTitleCheck, openMinimised, closeLeftoverWindows, closeOldWorkWindows, relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
 }
 
 navigate('dashboard');
