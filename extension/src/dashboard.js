@@ -447,7 +447,18 @@ chrome.storage.local.get('probeWins').then(async ({ probeWins }) => {
 }).catch(() => {});
 // The card's Sign in button: open the site, notice when the person is signed in, close
 // the tab and come back to Job-AI. Gives up after 15 minutes or if they close the tab.
-async function signInAndWatch(site, url) {
+// The "Apply on Reed / LinkedIn too" card: sign in, make a free account on the site's own page,
+// or switch the site off for good (no more cards, log lines or reminders about it).
+const SIGN_NAME = { reed: 'Reed', linkedin: 'LinkedIn' };
+const SIGN_TEXT = { reed: 'Most Reed jobs take applications through Reed itself, so Job-AI can send many more. Sign in once and it applies there every day.',
+  linkedin: 'Job-AI applies to LinkedIn Easy Apply jobs for you. Sign in once and it carries on by itself.' };
+const SIGN_URL = { reed: 'https://www.reed.co.uk/account/signin', linkedin: 'https://www.linkedin.com/login' };
+// While a sign-in / sign-up tab is open: the dashboard redraws every few seconds, so the card's
+// "waiting" state lives here, not in the buttons, or a second click would open a second tab.
+let signBusy = null; // { site, join }
+const signNote = (site, join) => `${join ? `Make your ${SIGN_NAME[site]} account` : `Sign in to ${SIGN_NAME[site]}`} in the new tab. Job-AI starts applying there as soon as you're signed in.`;
+const JOIN_URL = { reed: 'https://www.reed.co.uk/account/register', linkedin: 'https://www.linkedin.com/signup' };
+async function signInAndWatch(site, url, minutes = 15) {
   const me = await chrome.tabs.getCurrent().catch(() => null);
   const tab = await chrome.tabs.create({ url, active: true });
   return new Promise((resolve) => {
@@ -468,7 +479,7 @@ async function signInAndWatch(site, url) {
     };
     const onUpd = (id, info) => { if (id === tab.id && info.status === 'complete') check(); };
     const onGone = (id) => { if (id === tab.id) finish(false); };
-    const until = Date.now() + 15 * 60 * 1000;
+    const until = Date.now() + minutes * 60 * 1000;
     const poll = setInterval(() => { if (Date.now() > until) finish(false); else check(); }, 4000);
     chrome.tabs.onUpdated.addListener(onUpd);
     chrome.tabs.onRemoved.addListener(onGone);
@@ -1547,10 +1558,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     // far more jobs than employer websites give for everyday roles. Offer to connect it once set up.
     const authNow = await siteAuthState(), snooze = settings.signAskSnooze || {};
     const signAsk = hasLicence && setupDone.cvs && setupDone.search ? ['reed', 'linkedin'].find((k) => !RETIRED.has(k)
-      && authNow[k] && authNow[k].ok === false && !(Date.parse(snooze[k] || 0) > Date.now())) : null;
-    const SIGN_TEXT = { reed: '<strong>Sign in to Reed.</strong> Most Reed jobs take applications straight through Reed, so Job-AI can send many more. Sign in once (or make a free account) and it applies there every day.',
-      linkedin: '<strong>Sign in to LinkedIn.</strong> Job-AI then applies to LinkedIn Easy Apply jobs for you as well. Sign in once and it carries on by itself.' };
-    const SIGN_URL = { reed: 'https://www.reed.co.uk/account/signin', linkedin: 'https://www.linkedin.com/login' };
+      && (settings.extraSites || {})[k] === true && authNow[k] && authNow[k].ok === false && !(Date.parse(snooze[k] || 0) > Date.now())) : null;
     // "New: Job-AI can also apply on ..." waits until the first application has gone out too.
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
     const strictNotice = (await store.get('strictNotice')) === 'show';
@@ -1660,7 +1668,16 @@ VIEWS.dashboard = async function renderDashboardView() {
       ${!realAsk && !askReview && (settings.reviewDone || Date.parse(settings.reviewSnoozeUntil || 0) > Date.now()) && hasLicence && applied.length >= 10 && !settings.inviteSeen ? `<div data-pri="55" class="no-license-banner" id="inv-card"><span><strong>${applied.length} applications sent.</strong> Know someone job hunting? Give them 10 free applications and get a free week yourself.</span><button class="no-license-cta" id="inv-open" type="button">Invite a friend</button><button class="jump-link" id="inv-no" type="button">Not now</button></div>` : ''}
       ${realAsk ? `<div class="no-license-banner" id="real-allow" data-pri="40"><span><strong>Get more applications through.</strong> Allow Job-AI to press Send with a real click. Chrome shows a short "debugging" bar while it sends.</span><button class="no-license-cta" id="real-allow-btn">Allow</button><button class="jump-link" id="real-allow-no" type="button">Not now</button></div>` : ''}
       ${needSite.length ? `<div class="no-license-banner" id="site-allow" data-pri="20"><span><strong>${needSite.length} job${needSite.length > 1 ? 's' : ''} on ${needHosts.length > 1 ? needHosts.length + ' new employer sites' : 'a new employer site'}.</strong> Allow Job-AI to fill application forms on employer websites. You only need to do this once.</span><button class="no-license-cta" id="site-allow-btn">Allow</button></div>` : ''}
-      ${signAsk ? `<div class="no-license-banner" id="sign-ask" data-site="${signAsk}" data-pri="25"><span>${SIGN_TEXT[signAsk]}</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="sign-yes">Sign in to ${signAsk === 'reed' ? 'Reed' : 'LinkedIn'}</button><button class="welcome-skip-link" id="sign-no">Not now</button></span></div>` : ''}
+      ${signAsk ? `<div class="card sign-ask" id="sign-ask" data-site="${signAsk}" data-pri="25">
+        <div class="sign-ask-title">Apply on ${SIGN_NAME[signAsk]} too</div>
+        <p class="sign-ask-text">${SIGN_TEXT[signAsk]}</p>
+        <div class="sign-ask-actions">
+          <button class="primary sign-ask-btn" id="sign-yes"${signBusy ? ' disabled' : ''}>Sign in to ${SIGN_NAME[signAsk]}</button>
+          <button class="secondary sign-ask-btn" id="sign-join"${signBusy ? ' disabled' : ''}>Create a free account</button>
+          <button class="sign-ask-off" id="sign-off"${signBusy ? ' disabled' : ''}>I don't use ${SIGN_NAME[signAsk]}</button>
+        </div>
+        <p class="sign-ask-note" id="sign-note"${signBusy && signBusy.site === signAsk ? '' : ' hidden'}>${signBusy && signBusy.site === signAsk ? signNote(signBusy.site, signBusy.join) : ''}</p>
+      </div>` : ''}
       ${extraNotice ? `<div class="no-license-banner" data-pri="40"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner" data-pri="50"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
       ${offerWider ? `<div class="no-license-banner" data-pri="30"><span>${tooFar.length} jobs this week were skipped as not a close enough match. Include similar roles?</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Include similar roles</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
@@ -1974,16 +1991,30 @@ VIEWS.dashboard = async function renderDashboardView() {
     });
     // Sign in to Reed / LinkedIn: open the site's own sign-in page (Chrome can fill the saved
     // password). Once signed in, auto-run starts that agent straight away.
-    $('#sign-yes')?.addEventListener('click', async (e) => {
-      const site = $('#sign-ask').dataset.site, label = site === 'reed' ? 'Reed' : 'LinkedIn';
-      e.target.disabled = true; e.target.textContent = 'Waiting for you to sign in…';
-      const ok = await signInAndWatch(site, SIGN_URL[site]);
+    // Sign in, or make a free account: both open the site's own page and Job-AI watches for the
+    // signed-in page. A new account can take a while (email check), so that waits 30 minutes.
+    const signGo = async (join) => {
+      const card = $('#sign-ask'); if (!card || signBusy) return;
+      const site = card.dataset.site, label = SIGN_NAME[site];
+      signBusy = { site, join };
+      card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      const note = $('#sign-note');
+      if (note) { note.hidden = false; note.textContent = signNote(site, join); }
+      let ok = false;
+      try { ok = await signInAndWatch(site, join ? JOIN_URL[site] : SIGN_URL[site], join ? 30 : 15); }
+      finally { signBusy = null; }
       if (ok) { store.log(`Signed in to ${label}. Job-AI now applies on ${label} as well.`); await autoRun(); }
       if (isDashLike()) renderDashboard();
-    });
-    $('#sign-no')?.addEventListener('click', async () => {
-      const cur = await store.get('settings'), site = $('#sign-ask').dataset.site;
-      await store.patch('settings', { signAskSnooze: { ...(cur.signAskSnooze || {}), [site]: new Date(Date.now() + 3 * 864e5).toISOString() } });
+    };
+    $('#sign-yes')?.addEventListener('click', () => signGo(false));
+    $('#sign-join')?.addEventListener('click', () => signGo(true));
+    $('#sign-off')?.addEventListener('click', async () => {
+      const card = $('#sign-ask'); if (!card) return;
+      const site = card.dataset.site, cur = await store.get('settings');
+      await store.patch('settings', { extraSites: { ...(cur.extraSites || {}), [site]: false } });
+      if (agents[site]) agents[site].stop();
+      store.log(`${SIGN_NAME[site]} switched off. You can turn it back on any time in Settings, Job sites.`);
+      await loadConfig().catch(() => {});
       renderDashboard();
     });
     $('#extra-yes')?.addEventListener('click', async () => {
