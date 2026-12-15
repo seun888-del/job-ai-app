@@ -340,8 +340,8 @@ function filterHintHtml(fh) {
   if (!fh) return '';
   const list = fh.rows.map((r) => `${r.n} ${r.label}`).join(', ');
   return `<div class="card filter-hint-card" style="border:1.5px solid var(--accent, #2563eb)">
-    <h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">Your settings skipped ${fh.total} jobs${fh.sent ? ' this week' : ''}</h3>
-    <p class="card-hint" style="margin:0 0 12px">${fh.sent ? 'Applications are going out, but your settings are ruling out a lot of jobs.' : 'Nothing has been sent yet.'} Skipped: ${list}. Would you take any? Allow them and it checks again.</p>
+    <h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">Want more applications?</h3>
+    <p class="card-hint" style="margin:0 0 12px">Good jobs your CV fits are being left out by your settings: ${list}. Would you take any? Allow them and Job-AI applies to them too.</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${fh.rows.map((r) => `<button class="primary fh-fix" data-fix="${r.key}"${r.to ? ` data-to="${r.to}"` : ''} style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">${r.button}</button>`).join('')}<button class="secondary" id="fh-hide" style="margin:0;padding:10px 18px;font-size:14px;line-height:1.2;height:auto">Keep my settings</button></div></div>`;
 }
 async function widenFilter(key, to) {
@@ -1702,7 +1702,7 @@ VIEWS.dashboard = async function renderDashboardView() {
       </div>` : ''}
       ${extraNotice ? `<div class="no-license-banner" data-pri="40"><span><strong>New:</strong> Job-AI can now also apply on ${extraForRegion(region).map(([, l]) => l).join(us ? ', ' : ' and ').replace(/, ([^,]*)$/, ' and $1')} if you have an account there. It still applies on employers' own websites as well.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="extra-yes">Turn on</button><button class="welcome-skip-link" id="extra-no">No thanks</button></span></div>` : ''}
       ${askReview ? `<div class="no-license-banner" data-pri="50"><span>${applied.length} sent. Enjoying it? Leave a quick review.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="review-yes">Leave a review</button><button class="welcome-skip-link" id="review-no">Not now</button></span></div>` : ''}
-      ${offerWider ? `<div class="no-license-banner" data-pri="30"><span>${tooFar.length} jobs this week were skipped as not a close enough match. Include similar roles?</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Include similar roles</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
+      ${offerWider ? `<div class="no-license-banner" data-pri="30"><span>Want more applications? Job-AI can apply to similar roles your CV fits too.</span><span style="display:flex;gap:8px"><button class="no-license-cta" id="wider-yes">Include similar roles</button><button class="welcome-skip-link" id="wider-no">No thanks</button></span></div>` : ''}
 
       ${submitOffer ? `<div class="card" data-pri="20" style="border:1.5px solid #16a34a">
         <h3 style="margin:0 0 4px;font-size:20px;text-transform:none;letter-spacing:-0.01em;color:var(--text, inherit)">${ready.length + needs.length} NHS applications are waiting to be submitted</h3>
@@ -1768,11 +1768,11 @@ VIEWS.dashboard = async function renderDashboardView() {
       <div class="summary-grid summary-3" data-mode="home">
         <div class="summary-card applied" data-jump="tracker:applied" role="button" tabindex="0" title="See them in the Tracker"><div class="num">${applied.length}</div><div class="label">Applied</div><div class="sub">${esc(bySource.map(([s, n]) => `${LABEL[s]} ${n}`).join(' · '))}</div></div>
         <div class="summary-card pending" data-jump="tracker:open" role="button" tabindex="0" title="See them in the Tracker"><div class="num">${inQueue.length}</div><div class="label">Ready to send</div><div class="sub" aria-hidden="true">&nbsp;</div></div>
-        <div class="summary-card apply_failed" data-jump="attention" role="button" tabindex="0" title="Go to them"><div class="num">${needs.length + failed.length + ready.length + waiting.length + fedReady.length}</div><div class="label">Needs your input</div><div class="sub" aria-hidden="true">&nbsp;</div></div>
+        <div class="summary-card apply_failed" data-jump="attention" role="button" tabindex="0" title="Go to them"><div class="num">${needs.length + ready.length + waiting.length + fedReady.length}</div><div class="label">Needs your input</div><div class="sub" aria-hidden="true">&nbsp;</div></div>
       </div>
 
       ${waiting.length ? `<div class="card card-wide nhs-apps-card" data-mode="home">
-        <h3 style="margin:0 0 4px">Ready to send (${waiting.length})</h3>
+        <h3 style="margin:0 0 4px">Needs your input (${waiting.length})</h3>
         <p class="nhs-apps-hint">Each needs one step from you. Open it, do the step, press Submit.</p>
         ${waiting.map((a) => { const why = String(a.reason || '').split(' Ready for you:')[0]; return `<div class="nhs-app"><div class="nhs-app-main"><div class="nhs-app-title">${esc(a.title)}</div><div class="nhs-app-meta">${esc(a.company || '')}</div>${why && !/^(Ready for you:|Filled in\.)/.test(why) ? `<div class="nhs-app-missing">${esc(why)}</div>` : ''}</div><span class="badge badge-success">Ready to send</span><div class="nhs-app-actions"><button class="primary fill-open" data-id="${esc(a.jobId)}" data-label="${a.heldTabId ? 'Open' : 'Fill and open'}">${a.heldTabId ? 'Open' : 'Fill and open'}</button><button class="secondary mark-sent" data-id="${esc(a.jobId)}">I sent it</button><button class="secondary skip-send" data-id="${esc(a.jobId)}">Skip</button></div></div>`; }).join('')}
       </div>` : ''}
@@ -1853,7 +1853,7 @@ VIEWS.dashboard = async function renderDashboardView() {
     $('#dash-tailor')?.addEventListener('click', () => navigate('tailor'));
     $('#jump-agents')?.addEventListener('click', () => navigate('sites'));
     $('#sc-edit')?.addEventListener('click', () => navigate('search'));
-    $('#recent-all')?.addEventListener('click', () => { trackerFilter = 'all'; navigate('tracker'); });
+    $('#recent-all')?.addEventListener('click', () => { trackerFilter = 'applied'; navigate('tracker'); });
     tickLive();
     if (license && license.key && !(Date.parse(settings.checkinSnoozeUntil || 0) > Date.now())) fillCheckin(license.key);
     if (fewJobs) {
@@ -1893,7 +1893,7 @@ VIEWS.dashboard = async function renderDashboardView() {
         const j = c.dataset.jump;
         if (j.startsWith('tracker:')) { trackerFilter = j.slice(8); navigate('tracker'); return; }
         const t = $('.draft-offer-card') || $('.nhs-apps-card') || $('#nhs-list');
-        if (t) jumpTo(t); else { trackerFilter = 'all'; navigate('tracker'); }
+        if (t) jumpTo(t); else { trackerFilter = 'applied'; navigate('tracker'); }
       };
       c.addEventListener('click', go);
       c.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
@@ -2157,7 +2157,7 @@ async function fillCheckin(key) {
 }
 
 // ── Recent activity: the tailored CV and cover letter behind each application (same as the app) ──
-const RECENT = ['applied', 'apply_failed', 'ready', 'ready_to_submit', 'cv_ready', 'applying', 'processing'];
+const RECENT = ['applied', 'ready', 'ready_to_submit', 'cv_ready', 'applying', 'processing'];
 // "64% → 91%": how well their CV matched the advert before and after tailoring.
 function matchCell(j) {
   const a = Number(j.cvScore), b = Number(j.cvScoreBefore);
@@ -2450,7 +2450,9 @@ function weekLine(all) {
   if (!week.length) return '';
   const td = week.filter((j) => new Date(j.appliedAt).toDateString() === today).length;
   const hrs = Math.round(week.length * 0.5);
-  return `<p class="dash-week" style="margin:2px 0 6px;font-size:14px;font-variant-numeric:tabular-nums"><strong>${week.length} sent this week</strong> · ${td} today${hrs >= 1 ? ` · about ${hrs} hour${hrs > 1 ? 's' : ''} saved` : ''}</p>`;
+  // One honest line on how much it looked at, never a list of the jobs it passed over.
+  const checked = all.filter((j) => Date.parse(j.updatedAt || j.appliedAt || 0) > now - 7 * 864e5).length;
+  return `<p class="dash-week" style="margin:2px 0 6px;font-size:14px;font-variant-numeric:tabular-nums"><strong>${week.length} sent this week</strong> · ${td} today${hrs >= 1 ? ` · about ${hrs} hour${hrs > 1 ? 's' : ''} saved` : ''}</p>${checked > week.length + 5 ? `<p class="dash-checked" style="margin:0 0 6px;font-size:13px;color:var(--text-muted)">Checked ${checked} jobs this week and applied only where your CV fits.</p>` : ''}`;
 }
 // "18 of 25 sent today · next one in about 2 minutes": the agent paces itself on purpose.
 function paceLine(used, pace) {
@@ -2642,8 +2644,7 @@ function statsHtml(all, open = false) {
       <div class="summary-card applied"><div class="num">${applied.length}</div><div class="label">Total applied</div></div>
       <div class="summary-card pending"><div class="num">${(applied.length / daysActive).toFixed(1)}</div><div class="label">Avg / active day</div></div>
       <div class="summary-card cv_ready"><div class="num num-sm">${esc((bySource[0] || ['-'])[0])}</div><div class="label">Top source</div></div>
-      <div class="summary-card skipped"><div class="num">${skipRate}%</div><div class="label">Skip rate</div></div>
-      <div class="summary-card apply_failed"><div class="num">${failed.length}</div><div class="label">Failed</div></div>
+      <div class="summary-card skipped"><div class="num">${applied.filter((j) => Date.parse(j.appliedAt || j.updatedAt || 0) > Date.now() - 7 * 864e5).length}</div><div class="label">This week</div></div>
     </div>
     <details class="trk-stats"${open ? ' open' : ''}><summary>Charts and more stats</summary>
     <div class="dash-col-title analytics-graph-title">Applications (last 30 days)</div>
@@ -2651,7 +2652,6 @@ function statsHtml(all, open = false) {
     <div class="analytics-grid">
       <div class="card"><h3>By site</h3>${bars(bySource, 'var(--primary)')}</div>
       <div class="card"><h3>By CV</h3>${bars(byCv, 'var(--primary)')}</div>
-      <div class="card"><h3>Why jobs were skipped</h3>${bars(skipReasons, '#94a3b8')}</div>
     </div>
     <div class="analytics-tables">
       <div class="card"><h3>Top companies applied to</h3>${table(companies, 'Company')}</div>
@@ -2727,9 +2727,9 @@ setInterval(() => { if (isDashLike() && !document.hidden) renderDashboard(); }, 
 // ── Tracker ──────────────────────────────────────────────────────────────────
 const STAGE_LIST = [['applied', 'Applied'], ['replied', 'They replied'], ['phone_screen', 'Phone screen'], ['interview', 'Interview'], ['offer', 'Offer'], ['rejected', 'Rejected'], ['withdrawn', 'Withdrawn']];
 const STAGE = { replied: ['They replied', 'badge-info'], phone_screen: ['Phone screen', 'badge-info'], interview: ['Interview', 'badge-info'], offer: ['Offer', 'badge-success'], rejected: ['Rejected', 'badge-muted'], withdrawn: ['Withdrawn', 'badge-muted'] };
-const STATUS = { awaiting_review: ['Waiting for your review', 'badge-warning'], processing: ['Writing your CV', 'badge-info'], applied: ['Applied', 'badge-success'], apply_failed: ['Failed', 'badge-danger'], skipped: ['Skipped', 'badge-muted'], pending: ['Found', 'badge-info'], cv_ready: ['Ready to send', 'badge-info'], applying: ['Applying', 'badge-info'], ready: ['Waiting for you', 'badge-warning'], ready_to_submit: ['Ready to submit', 'badge-success'], needs_site: ['Allow site on Dashboard', 'badge-warning'] };
+const STATUS = { awaiting_review: ['Waiting for your review', 'badge-warning'], processing: ['Writing your CV', 'badge-info'], applied: ['Applied', 'badge-success'], apply_failed: ['Not sent', 'badge-danger'], skipped: ['Skipped', 'badge-muted'], pending: ['Found', 'badge-info'], cv_ready: ['Ready to send', 'badge-info'], applying: ['Applying', 'badge-info'], ready: ['Waiting for you', 'badge-warning'], ready_to_submit: ['Ready to submit', 'badge-success'], needs_site: ['Allow site on Dashboard', 'badge-warning'] };
 const SOURCE = { trac: 'NHS', reed: 'Reed', linkedin: 'LinkedIn', indeed: 'Indeed', dice: 'Dice', wellfound: 'Wellfound', ats: 'Company site', usajobs: 'Federal', jobbank: 'Job Bank', workhub: 'Recruiter', manual: 'You (Tailor)' };
-let trackerFilter = 'all';
+let trackerFilter = 'applied';
 let trackerQuery = '';
 VIEWS.tracker = async function renderTracker() {
   const all = (await store.jobs()).slice().sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -2744,9 +2744,9 @@ VIEWS.tracker = async function renderTracker() {
   const text = (j) => [j.title, j.company, SOURCE[j.source] || j.source, ((j.status === 'applied' && STAGE[j.stage]) || STATUS[j.status] || [j.status])[0], j.reason, j.notes].join(' ').toLowerCase();
   const matching = () => { const q = trackerQuery.toLowerCase().split(/\s+/).filter(Boolean); return q.length ? inTab.filter((j) => { const t = text(j); return q.every((w) => t.includes(w)); }) : inTab; };
   content.innerHTML = `
-    <div class="page-header trk-head"><div><h2>Tracker</h2><p>Every job Job-AI found, and what happened to it.</p></div>${logBtn}</div>
+    <div class="page-header trk-head"><div><h2>Tracker</h2><p>Every application Job-AI made for you.</p></div>${logBtn}</div>
     ${statsHtml(all)}
-    <div class="ext-inline" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">${[['all', 'All'], ['applied', 'Applied'], ['open', 'In progress'], ['skipped', 'Skipped']].map(([k, l]) => `<button class="${f === k ? 'primary' : 'secondary'} trk-f" data-f="${k}">${l}</button>`).join('')}
+    <div class="ext-inline" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">${[['applied', 'Applied'], ['open', 'In progress'], ['all', 'All'], ['skipped', 'Not applied']].map(([k, l]) => `<button class="${f === k ? 'primary' : 'secondary'} trk-f" data-f="${k}">${l}</button>`).join('')}
       <input id="trk-q" type="search" placeholder="Search jobs, companies, notes" aria-label="Search the Tracker" value="${esc(trackerQuery)}" style="flex:1;min-width:200px;max-width:360px;margin:0;height:40px;padding:0 14px;border:1px solid var(--border, #d9d4c7);border-radius:10px;font-size:14px;background:var(--surface, #fff);color:var(--text, #1c1b17)"></div>
     <div id="trk-rows"></div>`;
   // Only the table redraws while typing, so the search box keeps focus.
@@ -3807,7 +3807,7 @@ const TOUR_STEPS_SETUP = [
 // After a phone setup the pages are already filled in, so this tour is about using Job-AI.
 const USE_TOUR = (nhs) => [
   { view: 'dashboard', title: 'Start applying', tip: 'The Company Sites agent applies on employers\' own websites with a tailored CV. No accounts needed. It works in its own minimised Chrome window.', action: 'Leave those windows alone and keep this tab open. Closing it stops the agents.' },
-  { view: 'tracker', title: 'See every application', tip: 'Every job your agents found, and why any were skipped.', action: 'Check it any time. Anything that needs you shows at the top of the Dashboard.' },
+  { view: 'tracker', title: 'See every application', tip: 'Every application Job-AI sent, with the CV and letter it used.', action: 'Check it any time. Anything that needs you shows at the top of the Dashboard.' },
   { view: 'tailor', title: 'Found a job yourself? Tailor it', tip: 'Paste any advert, or a link, into Tailor. You get a tailored CV and cover letter, using only what is on your CV.', action: 'Download the CV, copy the letter and apply. Then press "I applied" to add it to your Tracker.' },
   { view: 'earn', title: 'Earn more: check your pay', tip: 'See what jobs like yours pay near you. Happy where you are? Turn on "Only move for more money".', action: 'Add your job title and salary, then press Check my pay.' },
   ...(nhs ? [{ view: 'trac-details', title: 'NHS jobs', tip: 'We filled in your jobs and qualifications from your CV. Trac also asks for your address, referees and a few declarations.', action: 'Check it, add anything missing and click Save. Then sign in to Trac from the NHS agent card.' }] : []),
