@@ -2455,9 +2455,7 @@ function weekLine(all) {
   if (!week.length) return '';
   const td = week.filter((j) => new Date(j.appliedAt).toDateString() === today).length;
   const hrs = Math.round(week.length * 0.5);
-  // One honest line on how much it looked at, never a list of the jobs it passed over.
-  const checked = all.filter((j) => Date.parse(j.updatedAt || j.appliedAt || 0) > now - 7 * 864e5).length;
-  return `<p class="dash-week" style="margin:2px 0 6px;font-size:14px;font-variant-numeric:tabular-nums"><strong>${week.length} sent this week</strong> · ${td} today${hrs >= 1 ? ` · about ${hrs} hour${hrs > 1 ? 's' : ''} saved` : ''}</p>${checked > week.length + 5 ? `<p class="dash-checked" style="margin:0 0 6px;font-size:13px;color:var(--text-muted)">Checked ${checked} jobs this week and applied only where your CV fits.</p>` : ''}`;
+  return `<p class="dash-week" style="margin:2px 0 6px;font-size:14px;font-variant-numeric:tabular-nums"><strong>${week.length} sent this week</strong> · ${td} today${hrs >= 1 ? ` · about ${hrs} hour${hrs > 1 ? 's' : ''} saved` : ''}</p>`;
 }
 // "18 of 25 sent today · next one in about 2 minutes": the agent paces itself on purpose.
 function paceLine(used, pace) {
