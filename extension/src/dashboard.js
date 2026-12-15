@@ -379,6 +379,14 @@ async function widenFilter(key, to) {
 // nobody is asked to sign in again for nothing. Checked in a minimised window now and then,
 // and straight after you sign in from the card's button.
 const SITE_AUTH = {
+  // Trac shows "My account" to everyone: only a Sign out control and no visible password box
+  // mean signed in (same rule as the NHS agent's own check, bot/modules/trac_apply.js).
+  trac: { url: 'https://apps.trac.jobs/', test: () => {
+    if (!/trac\.jobs/.test(location.hostname) || /\/login|\/register|sign[-_ ]?in/i.test(location.href)) return false;
+    const out = !!document.querySelector('a[href*="logout" i], a[href*="signout" i], a[href*="sign-out" i]') || /\bsign out\b|\blog out\b/i.test(document.body ? document.body.innerText : '');
+    const pw = document.querySelector('input[type="password"]');
+    return out && !(pw && pw.offsetParent !== null);
+  } },
   reed: { url: 'https://www.reed.co.uk/', test: () => location.hostname === 'www.reed.co.uk' && !/login|signin|authentication/i.test(location.pathname) && !document.querySelector('a[href*="/account/signin" i], a[href*="secure.reed.co.uk/login" i]') && !!document.body && document.body.innerText.length > 200 },
   linkedin: { url: 'https://www.linkedin.com/feed/', test: () => location.hostname.endsWith('linkedin.com') && !/\/(login|checkpoint|uas|authwall|signup)/i.test(location.pathname) && location.pathname !== '/' && (/^\/feed/.test(location.pathname) || !!document.querySelector('[class*="global-nav"], [class*="feed-identity"]')) },
   dice: { url: 'https://www.dice.com/home/home-feed', test: () => {
@@ -449,15 +457,16 @@ chrome.storage.local.get('probeWins').then(async ({ probeWins }) => {
 // the tab and come back to Job-AI. Gives up after 15 minutes or if they close the tab.
 // The "Apply on Reed / LinkedIn too" card: sign in, make a free account on the site's own page,
 // or switch the site off for good (no more cards, log lines or reminders about it).
-const SIGN_NAME = { reed: 'Reed', linkedin: 'LinkedIn' };
+const SIGN_NAME = { reed: 'Reed', linkedin: 'LinkedIn', trac: 'Trac' };
 const SIGN_TEXT = { reed: 'Most Reed jobs take applications through Reed itself, so Job-AI can send many more. Sign in once and it applies there every day.',
-  linkedin: 'Job-AI applies to LinkedIn Easy Apply jobs for you. Sign in once and it carries on by itself.' };
-const SIGN_URL = { reed: 'https://www.reed.co.uk/account/signin', linkedin: 'https://www.linkedin.com/login' };
+  linkedin: 'Job-AI applies to LinkedIn Easy Apply jobs for you. Sign in once and it carries on by itself.',
+  trac: 'Your NHS details are ready. Sign in to Trac once and Job-AI applies to NHS jobs for you every day.' };
+const SIGN_URL = { reed: 'https://www.reed.co.uk/account/signin', linkedin: 'https://www.linkedin.com/login', trac: 'https://apps.trac.jobs/' };
 // While a sign-in / sign-up tab is open: the dashboard redraws every few seconds, so the card's
 // "waiting" state lives here, not in the buttons, or a second click would open a second tab.
 let signBusy = null; // { site, join }
 const signNote = (site, join) => `${join ? `Make your ${SIGN_NAME[site]} account` : `Sign in to ${SIGN_NAME[site]}`} in the new tab. Job-AI starts applying there as soon as you're signed in.`;
-const JOIN_URL = { reed: 'https://www.reed.co.uk/account/register', linkedin: 'https://www.linkedin.com/signup' };
+const JOIN_URL = { reed: 'https://www.reed.co.uk/account/register', linkedin: 'https://www.linkedin.com/signup', trac: 'https://apps.trac.jobs/' };
 async function signInAndWatch(site, url, minutes = 15) {
   const me = await chrome.tabs.getCurrent().catch(() => null);
   const tab = await chrome.tabs.create({ url, active: true });
@@ -1557,7 +1566,12 @@ VIEWS.dashboard = async function renderDashboardView() {
     // UK: most Reed jobs take applications through Reed itself (about 7 in 10 in a Dec 2026 check),
     // far more jobs than employer websites give for everyday roles. Offer to connect it once set up.
     const authNow = await siteAuthState(), snooze = settings.signAskSnooze || {};
-    const signAsk = hasLicence && setupDone.cvs && setupDone.search ? ['reed', 'linkedin'].find((k) => !RETIRED.has(k)
+    // NHS (UK): offered to everyone set up, until they say no. Two steps: referees (the one thing
+    // the CV can't give), then Trac sign-in. Then Reed and LinkedIn, if switched on.
+    if (uk && hasLicence && setupDone.cvs && !settings.nhsOff && !(trac.employment || []).length) { if (await tracFromCv()) Object.assign(trac, (await store.get('trac')) || {}); }
+    const nhsAsk = uk && hasLicence && setupDone.cvs && setupDone.search && !settings.nhsOff
+      && (!setupDone.trac ? 'refs' : authNow.trac && authNow.trac.ok === false ? 'signin' : null);
+    const signAsk = nhsAsk ? 'trac' : hasLicence && setupDone.cvs && setupDone.search ? ['reed', 'linkedin'].find((k) => !RETIRED.has(k)
       && (settings.extraSites || {})[k] === true && authNow[k] && authNow[k].ok === false && !(Date.parse(snooze[k] || 0) > Date.now())) : null;
     // "New: Job-AI can also apply on ..." waits until the first application has gone out too.
     const extraNotice = (await store.get('extraNotice')) === 'show' && !anyExtra && applied.length > 0;
@@ -1668,13 +1682,21 @@ VIEWS.dashboard = async function renderDashboardView() {
       ${!realAsk && !askReview && (settings.reviewDone || Date.parse(settings.reviewSnoozeUntil || 0) > Date.now()) && hasLicence && applied.length >= 10 && !settings.inviteSeen ? `<div data-pri="55" class="no-license-banner" id="inv-card"><span><strong>${applied.length} applications sent.</strong> Know someone job hunting? Give them 10 free applications and get a free week yourself.</span><button class="no-license-cta" id="inv-open" type="button">Invite a friend</button><button class="jump-link" id="inv-no" type="button">Not now</button></div>` : ''}
       ${realAsk ? `<div class="no-license-banner" id="real-allow" data-pri="40"><span><strong>Get more applications through.</strong> Allow Job-AI to press Send with a real click. Chrome shows a short "debugging" bar while it sends.</span><button class="no-license-cta" id="real-allow-btn">Allow</button><button class="jump-link" id="real-allow-no" type="button">Not now</button></div>` : ''}
       ${needSite.length ? `<div class="no-license-banner" id="site-allow" data-pri="20"><span><strong>${needSite.length} job${needSite.length > 1 ? 's' : ''} on ${needHosts.length > 1 ? needHosts.length + ' new employer sites' : 'a new employer site'}.</strong> Allow Job-AI to fill application forms on employer websites. You only need to do this once.</span><button class="no-license-cta" id="site-allow-btn">Allow</button></div>` : ''}
-      ${signAsk ? `<div class="card sign-ask" id="sign-ask" data-site="${signAsk}" data-pri="25">
-        <div class="sign-ask-title">Apply on ${SIGN_NAME[signAsk]} too</div>
+      ${nhsAsk === 'refs' ? `<div class="card sign-ask" id="sign-ask" data-site="trac" data-step="refs" data-pri="25">
+        <div class="sign-ask-title">Apply to NHS jobs too</div>
+        <p class="sign-ask-text">The NHS is the UK's biggest employer. Job-AI fills in NHS applications on Trac for you, and your jobs are already filled in from your CV. Add two referees once and it can start.</p>
+        <div class="sign-ask-actions">
+          <button class="primary sign-ask-btn" id="nhs-refs">Add my referees</button>
+          <button class="sign-ask-off" id="sign-off">I don't want NHS jobs</button>
+        </div>
+      </div>` : ''}
+      ${signAsk && nhsAsk !== 'refs' ? `<div class="card sign-ask" id="sign-ask" data-site="${signAsk}" data-pri="25">
+        <div class="sign-ask-title">${signAsk === 'trac' ? 'Apply to NHS jobs too' : `Apply on ${SIGN_NAME[signAsk]} too`}</div>
         <p class="sign-ask-text">${SIGN_TEXT[signAsk]}</p>
         <div class="sign-ask-actions">
           <button class="primary sign-ask-btn" id="sign-yes"${signBusy ? ' disabled' : ''}>Sign in to ${SIGN_NAME[signAsk]}</button>
           <button class="secondary sign-ask-btn" id="sign-join"${signBusy ? ' disabled' : ''}>Create a free account</button>
-          <button class="sign-ask-off" id="sign-off"${signBusy ? ' disabled' : ''}>I don't use ${SIGN_NAME[signAsk]}</button>
+          <button class="sign-ask-off" id="sign-off"${signBusy ? ' disabled' : ''}>${signAsk === 'trac' ? "I don't want NHS jobs" : `I don't use ${SIGN_NAME[signAsk]}`}</button>
         </div>
         <p class="sign-ask-note" id="sign-note"${signBusy && signBusy.site === signAsk ? '' : ' hidden'}>${signBusy && signBusy.site === signAsk ? signNote(signBusy.site, signBusy.join) : ''}</p>
       </div>` : ''}
@@ -2007,13 +2029,24 @@ VIEWS.dashboard = async function renderDashboardView() {
       if (isDashLike()) renderDashboard();
     };
     $('#sign-yes')?.addEventListener('click', () => signGo(false));
+    // NHS step 1: referees. Opens NHS details at References with the first box ready to type in.
+    $('#nhs-refs')?.addEventListener('click', async () => {
+      const st0 = await store.get('settings');
+      await store.patch('settings', { wantsNhs: true, ...(!st0.tracSubmitChosen ? { autoSubmit: { ...(st0.autoSubmit || {}), trac: true } } : {}) });
+      await tracFromCv();
+      await navigate('trac-details');
+      const box = $('#rep-references'); if (!box) return;
+      box.closest('.card').scrollIntoView({ block: 'start' });
+      const first = box.querySelector('input'); if (first) first.focus({ preventScroll: true });
+    });
     $('#sign-join')?.addEventListener('click', () => signGo(true));
     $('#sign-off')?.addEventListener('click', async () => {
       const card = $('#sign-ask'); if (!card) return;
       const site = card.dataset.site, cur = await store.get('settings');
-      await store.patch('settings', { extraSites: { ...(cur.extraSites || {}), [site]: false } });
+      if (site === 'trac') await store.patch('settings', { nhsOff: true, wantsNhs: false });
+      else await store.patch('settings', { extraSites: { ...(cur.extraSites || {}), [site]: false } });
       if (agents[site]) agents[site].stop();
-      store.log(`${SIGN_NAME[site]} switched off. You can turn it back on any time in Settings, Job sites.`);
+      store.log(site === 'trac' ? 'NHS jobs switched off. You can turn them back on any time in Settings.' : `${SIGN_NAME[site]} switched off. You can turn it back on any time in Settings, Job sites.`);
       await loadConfig().catch(() => {});
       renderDashboard();
     });
@@ -3612,6 +3645,43 @@ const SELECTS = [
   ['careLeaver', 'Have you ever been in care (care leaver)?', ['', 'No', 'Yes', 'Prefer not to say']],
 ];
 const TEXTS = [['firstName', 'Forename'], ['middleName', 'Middle name(s)'], ['lastName', 'Surname'], ['email', 'Email'], ['mobile', 'Mobile telephone'], ['address', 'Address'], ['city', 'City / town'], ['county', 'County'], ['postcode', 'Postcode'], ['country', 'Country'], ['ni', 'National Insurance number'], ['dob', 'Date of birth (DD/MM/YYYY)'], ['convictionDetails', 'Conviction details (only if you have unspent convictions)'], ['adjustments', 'Adjustments you need for an interview (if any)']];
+// NHS details from the CV and the user's details, so the NHS agent can start without the long
+// form: jobs (employer, title, dates, duties), search terms and personal details. Only fills
+// blanks, never overwrites what the user typed. Referees are never made up: the user adds them.
+const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 };
+function cvDate(t) {
+  t = String(t || '').trim().toLowerCase();
+  if (!t || /present|current|now|today|date/.test(t)) return '';
+  const y = (t.match(/(19|20)\d{2}/) || [])[0]; if (!y) return '';
+  const m = MONTHS[(t.match(/[a-z]{3,4}/) || [''])[0].slice(0, 4)] || MONTHS[(t.match(/[a-z]{3}/) || [''])[0]] || (/(\d{1,2})[\/.-](19|20)\d{2}/.test(t) ? Number(t.match(/(\d{1,2})[\/.-](19|20)\d{2}/)[1]) : 1);
+  return `01/${String(m).padStart(2, '0')}/${y}`;
+}
+async function tracFromCv() {
+  const cv = await store.get('cv'); if (!(cv && cv.text)) return false;
+  const p = (await store.get('profile')) || {};
+  const t = { ...((await store.get('trac')) || {}) };
+  let changed = false;
+  const blank = (k, v) => { if (v && !t[k]) { t[k] = v; changed = true; } };
+  if (!(t.employment || []).length) {
+    let exp = [];
+    try { exp = (require('../../bot/modules/cv_parser').parseCV(cv.text, {}).experience || []); } catch (_) {}
+    const jobs = exp.filter((r) => r && r.company && r.title).slice(0, 10).map((r) => {
+      const [a, b] = String(r.dates || '').split(/\s+(?:to|until|-|–|—)\s+/i);
+      return { employer: String(r.company).split(',')[0].trim(), jobTitle: String(r.title).trim(), start: cvDate(a), end: cvDate(b), reason: '', duties: (r.bullets || []).join(' ').slice(0, 1500) };
+    });
+    if (jobs.length) { t.employment = jobs; changed = true; }
+  }
+  if (!(t.searchTerms || []).length && (p.searchTerms || []).length) { t.searchTerms = p.searchTerms.slice(0, 40); changed = true; }
+  const addr = String(p.address || '');
+  const pc = (addr.match(/[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}/i) || [''])[0].toUpperCase();
+  blank('firstName', p.firstName); blank('lastName', p.lastName); blank('email', p.email); blank('mobile', p.phone);
+  blank('city', String(p.location || '').split(',')[0].trim()); blank('postcode', pc);
+  blank('address', pc ? addr.replace(pc, '').replace(/[,\s]+$/, '').trim() : '');
+  blank('country', 'United Kingdom');
+  if (/^yes$/i.test(p.britishCitizen || '')) blank('rightToWork', 'British citizen');
+  if (changed) await store.set('trac', t);
+  return changed;
+}
 const REPS = {
   employment: [['employer', 'Employer'], ['jobTitle', 'Your job title'], ['start', 'Start (DD/MM/YYYY)'], ['end', 'End (DD/MM/YYYY, blank if current)'], ['reason', 'Reason for leaving'], ['duties', 'Brief description of duties & responsibilities', 'ta']],
   education: [['qualification', 'Subject / qualification'], ['place', 'Place of study'], ['grade', 'Grade / result'], ['year', 'Year obtained']],
