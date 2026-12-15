@@ -4,7 +4,7 @@
 import cfg from '../shims/config.js';
 import * as store from '../lib/store.js';
 import { Page } from '../driver/page.js';
-import { stopOnWindowClose, agentWindow, releaseWindow, showWindow } from './base.js';
+import { stopOnWindowClose, agentWindow, dropStarterTab, releaseWindow, showWindow } from './base.js';
 
 const trac = require('../../../bot/modules/trac_source');
 const salary = require('../../../bot/modules/salary_filter');
@@ -59,6 +59,7 @@ export class TracAgent {
       this.windowId = await agentWindow(this);
       unwatch = stopOnWindowClose(this);
       this.page = await Page.open('about:blank', { windowId: this.windowId });
+      dropStarterTab(this.windowId);
       while (this.running) {
         const off = cfg.outsideSchedule();
         if (off) { if (this._offMsg !== off) this.log(off); this._offMsg = off; await this.wait(Date.now() + 5 * 60 * 1000); continue; }

@@ -3,10 +3,13 @@ const URL = chrome.runtime.getURL('dashboard.html');
 
 async function openDashboard(quiet) {
   const [tab] = await chrome.tabs.query({ url: URL });
-  if (tab) { if (quiet !== true) { await chrome.tabs.update(tab.id, { active: true }); await chrome.windows.update(tab.windowId, { focused: true }); } return; }
+  if (tab) { reloadDeadDashboard().catch(() => {}); if (quiet !== true) { await chrome.tabs.update(tab.id, { active: true }); await chrome.windows.update(tab.windowId, { focused: true }); } return; }
   const t = await chrome.tabs.create({ url: URL, pinned: true, active: quiet !== true });
   // Chrome's Memory Saver must never put this tab to sleep: the agents run in it.
   if (t) await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
+  // Opened a moment too early (just after an update), Chrome shows "This page has been blocked"
+  // instead of Job-AI and nothing runs. Check it really loaded, and reload it if not.
+  for (const ms of [6000, 20000]) setTimeout(() => reloadDeadDashboard().catch(() => {}), ms);
 }
 
 chrome.action.onClicked.addListener(() => openDashboard());
@@ -53,12 +56,21 @@ async function onChromeStart() {
   setTimeout(reloadDeadDashboard, 5000);
 }
 async function reloadDeadDashboard() {
-  const tabs = await chrome.tabs.query({ url: URL }).catch(() => []);
-  if (!tabs.length || !chrome.runtime.getContexts) return;
-  const live = await chrome.runtime.getContexts({ contextTypes: ['TAB'] }).catch(() => null);
-  if (!live) return;
-  const liveTabs = new Set(live.map((c) => c.tabId));
-  for (const t of tabs) if (!liveTabs.has(t.id)) await chrome.tabs.reload(t.id).catch(() => {});
+  // A tab with no Job-AI page behind it, twice, 3 seconds apart: a healthy page that is still
+  // starting up shows as not live for a moment, and reloading it then would interrupt it.
+  const dead = async () => {
+    const tabs = await chrome.tabs.query({ url: URL }).catch(() => []);
+    if (!tabs.length || !chrome.runtime.getContexts) return [];
+    const live = await chrome.runtime.getContexts({ contextTypes: ['TAB'] }).catch(() => null);
+    if (!live) return [];
+    const liveTabs = new Set(live.map((c) => c.tabId));
+    return tabs.filter((t) => t.status === 'complete' && !liveTabs.has(t.id)).map((t) => t.id);
+  };
+  const first = await dead();
+  if (!first.length) return;
+  await new Promise((r) => setTimeout(r, 3000));
+  const again = new Set(await dead());
+  for (const id of first) if (again.has(id)) await chrome.tabs.reload(id).catch(() => {});
 }
 chrome.runtime.onStartup.addListener(onChromeStart);
 // Test builds only: a test Chrome loads the extension fresh each launch, so onStartup never fires.

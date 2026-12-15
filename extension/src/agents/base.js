@@ -106,8 +106,20 @@ export async function agentWindow(agent) {
   winUsers.add(agent);
   const id = sharedWin && (await sharedWin);
   if (id && (await chrome.windows.get(id).catch(() => null))) return id;
-  sharedWin = openMinimised(undefined, 'work');
+  sharedWin = openMinimised(undefined, 'work').then(async (wid) => {
+    // The blank tab Chrome opens with a new window: closed once the first agent has its own tab.
+    const [t] = wid ? await chrome.tabs.query({ windowId: wid }).catch(() => []) : [];
+    if (t) starterTabs.set(wid, t.id);
+    return wid;
+  });
   return sharedWin;
+}
+const starterTabs = new Map();
+export function dropStarterTab(windowId) {
+  const id = starterTabs.get(windowId);
+  if (id == null) return;
+  starterTabs.delete(windowId);
+  chrome.tabs.remove(id).catch(() => {});
 }
 export async function releaseWindow(agent) {
   winUsers.delete(agent);
@@ -164,7 +176,17 @@ export class SiteAgent {
   async search() {}
   async apply() { return false; }
 
+  // One run at a time. A Start that comes while the last run is still finishing its step (Stop
+  // then Start, or auto-run starting it again) waits for that run to end and tidy its tab away,
+  // so two runs never share one agent and each run's pages are closed when it ends.
   async start() {
+    if (this._running) return;
+    if (this._loop) { await this._loop.catch(() => {}); if (this._running) return; }
+    const run = this._run();
+    this._loop = run;
+    try { await run; } finally { if (this._loop === run) this._loop = null; }
+  }
+  async _run() {
     if (this._running) return;
     // A warm-up already running: let it finish its CV, then send that one first.
     if (this._prep) { this.log('Finishing your first tailored CV, then sending it.'); await this._prep.catch(() => {}); }
@@ -217,6 +239,7 @@ export class SiteAgent {
       if (!this._unwatch) this._unwatch = stopOnWindowClose(this);
     }
     this.page = await Page.open('about:blank', { windowId: this.windowId });
+    dropStarterTab(this.windowId);
     return this.page;
   }
   stop() { this.preparing = false; this.wanted = false; if (this._running) { this.running = false; this.log('Stopping after the current step.'); this.onChange(); } }

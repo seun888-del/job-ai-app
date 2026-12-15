@@ -911,6 +911,28 @@ async function closeLeftoverWindows() {
     if (closed) store.log(`Closed ${closed} leftover Job-AI window${closed > 1 ? 's' : ''} from last time.`);
   } catch (_) {}
 }
+// The agents' work window from before this page loaded (Job-AI was refreshed, or restarted after
+// an update or a crash): its LinkedIn, Reed and company-site tabs belong to agents that no longer
+// exist, so close it. Every agent opens a fresh one when it starts. Forms waiting for the user
+// ('held' windows) stay.
+async function closeOldWorkWindows() {
+  try {
+    const { ownWindows = {} } = await chrome.storage.session.get('ownWindows');
+    let changed = false;
+    for (const [id, kind] of Object.entries(ownWindows)) {
+      if (kind !== 'work' || ownWindowIds.has(Number(id))) continue;
+      await chrome.windows.remove(Number(id)).catch(() => {});
+      delete ownWindows[id]; changed = true;
+    }
+    if (changed) {
+      // Re-read so a window an agent of this page noted meanwhile isn't dropped from the list.
+      const { ownWindows: now = {} } = await chrome.storage.session.get('ownWindows');
+      for (const id of Object.keys(now)) if (now[id] === 'work' && !ownWindowIds.has(Number(id))) delete now[id];
+      await chrome.storage.session.set({ ownWindows: now });
+    }
+  } catch (_) {}
+}
+closeOldWorkWindows();
 closeLeftoverWindows();
 setTimeout(closeLeftoverWindows, 15000); // Chrome restores old windows a few seconds after start
 // Chrome may restore this tab before it says it has started, so also listen for the signal.
@@ -4123,7 +4145,13 @@ async function remoteStatus() {
   const skipReasons = {}; for (const j of all) if (j.status === 'skipped' && j.reason) { const r = String(j.reason).replace(/\s*\([^)]*\d[^)]*\)\s*$/, '').replace(/\d+%/g, '').trim().slice(0, 80); skipReasons[r] = (skipReasons[r] || 0) + 1; }
   const blocked = !licenceActive(g.license) ? (g.license.key ? 'Your Job-AI access has ended. Subscribe to keep applying.' : 'Activate Job-AI in Chrome first.')
     : !(g.cv && g.cv.text) ? 'Add your CV in Job-AI first.' : applied >= cap ? `Today's limit of ${cap} applications is reached. Agents carry on tomorrow.` : '';
+  const authNow = await siteAuthState(), onNow = (g.settings && g.settings.extraSites) || {};
   return {
+    // For the founder's "Needs attention" list: which version this is, and for each sign-in job site
+    // whether it's on and whether Chrome is signed in there.
+    version: chrome.runtime.getManifest().version,
+    sites: Object.fromEntries(['linkedin', 'reed', 'dice', 'wellfound'].filter((k) => !RETIRED.has(k))
+      .map((k) => [k, { on: !!onNow[k], signed_in: authNow[k] ? authNow[k].ok === true : null }])),
     awake: awakeHeld,
     agents: Object.keys(agents).filter((k) => !RETIRED.has(k)).map((k) => ({ key: k, label: REMOTE_LABELS[k], state: agents[k].started ? 'running' : 'stopped', enabled: g.enabled(k), canRun: g.canRun[k] })),
     applied_today: applied, daily_cap: cap,
@@ -4370,7 +4398,7 @@ async function remotePost(path, body, signal) {
 // Test builds only (node build.mjs --test): lets automated tests drive the same objects.
 // Release builds leave this out, so nothing internal is exposed on the page.
 if (process.env.JOBAI_TEST === '1') {
-  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { preflightFormQuestions, llm: require("./shims/llm.js"), focusJD: require("../../bot/modules/jd_focus").focusJD, cvScorer: require("../../bot/modules/cv_scorer"), cleanText: require("../../bot/modules/cv_cleaner").cleanText, transferable: require("../../bot/modules/transferable"), titleMatch: require("../../bot/modules/title_match"), jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), recipes: require('../../bot/modules/ats_recipes'), remoteStatus, loadRecipes, attachTitleCheck, openMinimised, closeLeftoverWindows, relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
+  globalThis.__jobaiTest = { scoreJob, agent, agents, mods: { preflightFormQuestions, llm: require("./shims/llm.js"), focusJD: require("../../bot/modules/jd_focus").focusJD, cvScorer: require("../../bot/modules/cv_scorer"), cleanText: require("../../bot/modules/cv_cleaner").cleanText, transferable: require("../../bot/modules/transferable"), titleMatch: require("../../bot/modules/title_match"), jobbank: require('../../bot/modules/jobbank'), reed: require('../../bot/modules/reed'), linkedin: require('../../bot/modules/linkedin'), indeed: require('../../bot/modules/indeed'), dice: require('../../bot/modules/dice'), wellfound: require('../../bot/modules/wellfound'), ats: require('../../bot/modules/ats_filler'), recipes: require('../../bot/modules/ats_recipes'), remoteStatus, loadRecipes, attachTitleCheck, openMinimised, closeLeftoverWindows, closeOldWorkWindows, relevance: require('../../bot/modules/relevance_gate'), feedJobs, fetchJD, fillAndOpen }, store, cfg, loadConfig, Page, vfs, vfsReady, trac: require('../../bot/modules/trac_source'), apply: require('../../bot/modules/trac_apply'), parseCV: require('../../bot/modules/cv_parser').parseCV, pdf: require('../../bot/modules/cv_pdf_writer') };
 }
 
 navigate('dashboard');
