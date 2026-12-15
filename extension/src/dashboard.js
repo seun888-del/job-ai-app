@@ -1210,7 +1210,7 @@ $$('#nav .tab').forEach((b) => b.addEventListener('click', () => navigate(b.data
     const sc = document.getElementById('app-body') || document.scrollingElement;
     const spy = () => {
       if (!bar.isConnected) { sc.removeEventListener('scroll', spy); return; }
-      const top = bar.getBoundingClientRect().bottom + 24; let on = 0;
+      const bb = bar.getBoundingClientRect().bottom, top = bb + Math.max(24, (window.innerHeight - bb) * 0.35); let on = 0; // the section filling the upper screen
       secs.forEach(([c], i) => { if (c.getBoundingClientRect().top <= top) on = i; });
       if (sc.scrollTop + sc.clientHeight >= sc.scrollHeight - 4) on = secs.length - 1;
       if (lock !== null) on = lock;
@@ -3689,8 +3689,8 @@ const REPS = {
 };
 function repHtml(group, items) {
   return (items.length ? items : [{}]).map((it) => `<div class="tracd-row" data-group="${group}">
-    <div class="tracd-grid">${REPS[group].filter((f) => f[2] !== 'ta').map(([k, l]) => `<input class="tracd" data-k="${k}" type="text" value="${esc(it[k] || '')}" placeholder="${esc(l)}">`).join('')}</div>
-    ${REPS[group].filter((f) => f[2] === 'ta').map(([k, l]) => `<textarea class="tracd" data-k="${k}" rows="2" placeholder="${esc(l)}">${esc(it[k] || '')}</textarea>`).join('')}
+    <div class="tracd-grid">${REPS[group].filter((f) => f[2] !== 'ta').map(([k, l]) => { const [, nm, hint] = l.match(/^(.*?)(?:\s*\((.*)\))?$/); return `<label class="rep-f"><span>${esc(nm)}</span><input class="tracd" data-k="${k}" type="text" value="${esc(it[k] || '')}" placeholder="${esc(hint || '')}"></label>`; }).join('')}</div>
+    ${REPS[group].filter((f) => f[2] === 'ta').map(([k, l]) => `<label class="rep-f rep-f-wide"><span>${esc(l)}</span><textarea class="tracd" data-k="${k}" rows="2">${esc(it[k] || '')}</textarea></label>`).join('')}
     <button class="tracd-del" type="button">Remove</button></div>`).join('');
 }
 
@@ -3746,7 +3746,9 @@ VIEWS['trac-details'] = async function renderTrac() {
       <textarea id="gaps" class="tracd" rows="3" placeholder="e.g. Jan to Jun 2023: career break to care for a family member.">${esc(d.employmentGaps || '')}</textarea></div>
 
     <div class="card"><h3>References <span style="font-weight:400;color:var(--text-muted);font-size:13px">(cover the last 3 years)</span></h3>
-      <div id="rep-references">${repHtml('references', d.references || [])}</div><button class="secondary tracd-add" data-group="references" type="button">+ Add reference</button></div>
+      <div id="rep-references">${repHtml('references', d.references || [])}</div>
+      <div class="refs-foot"><button class="secondary tracd-add" data-group="references" type="button">+ Add reference</button><button class="primary" id="refs-done" type="button">Done, back to Dashboard</button></div>
+      <p class="refs-st" id="refs-st" aria-live="polite">Saves automatically as you type.</p></div>
 
     <div class="card"><h3>Education &amp; qualifications</h3>
       <div id="rep-education">${repHtml('education', d.education || [])}</div><button class="secondary tracd-add" data-group="education" type="button">+ Add qualification</button></div>
@@ -3773,7 +3775,8 @@ VIEWS['trac-details'] = async function renderTrac() {
   $$('.tracd-add').forEach((b) => b.addEventListener('click', () => { $('#rep-' + b.dataset.group).insertAdjacentHTML('beforeend', repHtml(b.dataset.group, [{}])); bindDel(); }));
   bindDel();
 
-  $('#save').addEventListener('click', async () => {
+  // Saves as the user types (no Save button to find), and on Save / Done.
+  const saveTrac = async () => {
     const t = { ...(await store.get('trac')) };
     $$('.t-text').forEach((i) => { t[i.dataset.k] = i.value.trim(); });
     $$('.t-sel').forEach((s) => { t[s.dataset.k] = s.value; });
@@ -3787,8 +3790,30 @@ VIEWS['trac-details'] = async function renderTrac() {
     const fill = { firstName: t.firstName, lastName: t.lastName, email: t.email, phone: t.mobile, location: t.city };
     await store.patch('profile', Object.fromEntries(Object.entries(fill).filter(([k, v]) => v && !p[k])));
     const bad = (t.references || []).flatMap((r, i) => [!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(r.email || '') ? `${r.name || 'Referee ' + (i + 1)} needs a valid email` : '', String(r.phone || '').replace(/\D/g, '').length < 10 ? `${r.name || 'Referee ' + (i + 1)} needs a phone number` : ''].filter(Boolean));
-    setSt('#save-st', bad.length ? 'Saved, but check: ' + bad.join('; ') + '.' : '✓ Saved. The agent uses these on every NHS form.', !!bad.length);
     await loadConfig();
+    return { t, bad };
+  };
+  let saveTimer = null;
+  // Listeners sit on this page's own cards (redrawn with the page), never on the shared #content.
+  const onInput = (e) => {
+    if (!e.target.closest('.tracd-row, .tracd-grid, #terms, #gaps') || !$('#refs-done')) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => { await saveTrac(); const st = $('#refs-st'); if (st) { st.textContent = '✓ Saved'; st.classList.remove('bad'); } }, 700);
+  };
+  $$('.card', content).forEach((c) => { c.addEventListener('input', onInput); c.addEventListener('change', (e) => { if (e.target.matches('.t-sel, .sector') && $('#refs-done')) saveTrac(); }); });
+  $('#refs-done').addEventListener('click', async () => {
+    clearTimeout(saveTimer);
+    const { t, bad } = await saveTrac();
+    const st = $('#refs-st');
+    const n = (t.references || []).filter((r) => r.name).length;
+    if (n < 2 || bad.length) { st.textContent = n < 2 ? 'Add two referees first. Saved so far.' : 'Saved, but check: ' + bad.join('; ') + '.'; st.classList.add('bad'); return; }
+    store.log('Referees saved. Job-AI can apply to NHS jobs once you are signed in to Trac.');
+    navigate('dashboard');
+  });
+  $('#save').addEventListener('click', async () => {
+    clearTimeout(saveTimer);
+    const { bad } = await saveTrac();
+    setSt('#save-st', bad.length ? 'Saved, but check: ' + bad.join('; ') + '.' : '✓ Saved. The agent uses these on every NHS form.', !!bad.length);
   });
 };
 
