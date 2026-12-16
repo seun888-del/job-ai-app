@@ -4,7 +4,17 @@ const URL = chrome.runtime.getURL('dashboard.html');
 async function openDashboard(quiet) {
   const [tab] = await chrome.tabs.query({ url: URL });
   if (tab) { reloadDeadDashboard().catch(() => {}); if (quiet !== true) { await chrome.tabs.update(tab.id, { active: true }); await chrome.windows.update(tab.windowId, { focused: true }); } return; }
-  const t = await chrome.tabs.create({ url: URL, pinned: true, active: quiet !== true });
+  // No Chrome window open (Chrome kept running after its last window closed, or started with the
+  // computer): Job-AI gets its own small minimized window instead.
+  const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+  let t;
+  if (!wins.length) {
+    const w = await chrome.windows.create({ url: URL, state: 'minimized', focused: false }).catch(() => null);
+    // Chrome can ignore "minimized" on a new window: minimize it again.
+    if (w && w.state !== 'minimized') await chrome.windows.update(w.id, { state: 'minimized' }).catch(() => {});
+    t = w && w.tabs && w.tabs[0];
+    if (t) await chrome.tabs.update(t.id, { pinned: true }).catch(() => {});
+  } else t = await chrome.tabs.create({ url: URL, pinned: true, active: quiet !== true });
   // Chrome's Memory Saver must never put this tab to sleep: the agents run in it.
   if (t) await chrome.tabs.update(t.id, { autoDiscardable: false }).catch(() => {});
   // Opened a moment too early (just after an update), Chrome shows "This page has been blocked"
@@ -39,16 +49,19 @@ chrome.runtime.onMessageExternal.addListener((msg, sender, reply) => {
 // never reopened Job-AI, so nothing was sent).
 // Remembered running agents, minus any the user stopped with Stop applying (the list can lag).
 const notStopped = (list, settings) => (list || []).filter((k) => !((settings && settings.userStopped) || {})[k]);
-async function onChromeStart() {
+// Should Job-AI be applying now? Set up and not stopped (auto-run), or agents left running.
+async function wantsToRun() {
   const { settings, runningAgents, license, cv } = await chrome.storage.local.get(['settings', 'runningAgents', 'license', 'cv']);
   const on = settings && settings.openOnStartup;
-  if (!settings || on === false) return;
-  // Set up and not stopped by the user: Job-AI opens and applies by itself (auto-run).
+  if (!settings || on === false) return false;
   const l = license || {};
   const active = !!(l.key && ['trial', 'active'].includes(l.status) && (!l.expiresAt || new Date(l.expiresAt) > new Date()));
   const stopped = settings.userStopped || {};
   const autoRun = active && !!(cv && cv.text) && !stopped.ats;
-  if (on !== true && !notStopped(runningAgents, settings).length && !autoRun) return;
+  return on === true || !!notStopped(runningAgents, settings).length || autoRun;
+}
+async function onChromeStart() {
+  if (!(await wantsToRun())) return;
   await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'chrome' });
   await openDashboard(true);
   // Chrome can restore the pinned Job-AI tab before the extension is ready, leaving an error page
@@ -123,10 +136,12 @@ chrome.tabs.onRemoved.addListener(async (tabId, info) => {
 // user wants it closed, so it stays closed until Chrome starts again. Not when a whole window
 // or Chrome is closing (Chrome start carries on then), and not while an update is applied.
 async function reopenIfRunning(info) {
-  if (!info || info.isWindowClosing) return;
-  const { runningAgents, settings, updatePending, resumeAfterUpdate } = await chrome.storage.local.get(['runningAgents', 'settings', 'updatePending', 'resumeAfterUpdate']);
-  if (!notStopped(runningAgents, settings).length || updatePending || resumeAfterUpdate) return;
-  if (settings && settings.openOnStartup === false) return;
+  if (!info) return;
+  const { updatePending, resumeAfterUpdate } = await chrome.storage.local.get(['updatePending', 'resumeAfterUpdate']);
+  if (updatePending || resumeAfterUpdate || !(await wantsToRun())) return;
+  // A whole window closing: carry on in another open window. The last window closing is handled
+  // by windows.onRemoved below (Job-AI's own minimized window).
+  if (info.isWindowClosing && !(await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [])).length) return;
   const { reopenedAt = 0, keepClosed } = await chrome.storage.session.get(['reopenedAt', 'keepClosed']).catch(() => ({}));
   if (keepClosed) return;
   if (Date.now() - reopenedAt < 3 * 60 * 1000) { await chrome.storage.session.set({ keepClosed: true }).catch(() => {}); return; }
@@ -148,3 +163,22 @@ async function resumeAfterReload() {
   await openDashboard(true);
 }
 if (process.env.JOBAI_TEST === '1') globalThis.__jobaiAfterReload = resumeAfterReload;
+
+// Chrome's last window closed. With the "background" permission Chrome keeps running (and starts
+// with the computer), so Job-AI carries on applying in its own minimized window. Closing that
+// window again within 3 minutes leaves it closed until Chrome next starts. Not while updating.
+chrome.windows.onRemoved.addListener(async () => {
+  try {
+    await new Promise((r) => setTimeout(r, 2000));
+    const wins = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => [{}]);
+    if (wins.length || (await chrome.tabs.query({ url: URL })).length) return;
+    const { updatePending, resumeAfterUpdate } = await chrome.storage.local.get(['updatePending', 'resumeAfterUpdate']);
+    if (updatePending || resumeAfterUpdate || !(await wantsToRun())) return;
+    const { reopenedAt = 0, keepClosed } = await chrome.storage.session.get(['reopenedAt', 'keepClosed']).catch(() => ({}));
+    if (keepClosed) return;
+    if (Date.now() - reopenedAt < 3 * 60 * 1000) { await chrome.storage.session.set({ keepClosed: true }).catch(() => {}); return; }
+    await chrome.storage.session.set({ reopenedAt: Date.now() }).catch(() => {});
+    await chrome.storage.local.set({ startupOpen: Date.now(), startupReason: 'chrome_closed' });
+    await openDashboard(true);
+  } catch (_) {}
+});

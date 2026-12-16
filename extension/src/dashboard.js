@@ -487,6 +487,8 @@ async function probeSite(site) {
   let win;
   try {
     win = await chrome.windows.create({ url: SITE_AUTH[site].url, state: 'minimized', focused: false });
+    // Chrome can ignore "minimized" on a new window: minimize it again so it never pops up.
+    if (win.state !== 'minimized') await chrome.windows.update(win.id, { state: 'minimized' }).catch(() => {});
     // Remembered, so a check cut short (Job-AI's tab reloaded or closed) is closed next time.
     chrome.storage.local.get('probeWins').then(({ probeWins }) => chrome.storage.local.set({ probeWins: [...(probeWins || []), win.id].slice(-10) })).catch(() => {});
     const tabId = win.tabs[0].id;
@@ -922,7 +924,9 @@ async function resumeAfterChromeStart() {
   const carry = runningAgents.filter((k) => agents[k] && !off[k]);
   if (!carry.length) return;
   carry.forEach(runAgent);
-  store.log(startupReason === 'closed'
+  store.log(startupReason === 'chrome_closed'
+    ? 'Chrome was closed, so Job-AI keeps applying in a small window. To stop, press Stop applying.'
+    : startupReason === 'closed'
     ? "Job-AI's tab was closed, so it opened again to keep applying. To stop, press Stop applying."
     : startupReason === 'update' ? 'Job-AI was updated: your agents carry on.'
     : startupOpen ? 'Chrome started: your agents carry on.' : 'Carrying on from last time. To stop, press Stop applying.');
@@ -1859,7 +1863,7 @@ VIEWS.dashboard = async function renderDashboardView() {
       <div data-mode="browser">
           <div class="card computer-card">
             <label class="checkbox-label" style="align-items:flex-start;margin:0 0 12px"><input type="checkbox" class="pc" data-k="keepAwake" ${settings.keepAwake !== false ? 'checked' : ''}><span><strong>Keep awake while applying</strong><br><small class="muted">Stops your computer sleeping mid-application.</small></span></label>
-            <label class="checkbox-label" style="align-items:flex-start;margin:0 0 12px"><input type="checkbox" class="pc" data-k="openOnStartup" ${settings.openOnStartup !== false ? 'checked' : ''}><span><strong>Open when Chrome starts</strong><br><small class="muted">Job-AI opens in a pinned tab and carries on applying.</small></span></label>
+            <label class="checkbox-label" style="align-items:flex-start;margin:0 0 12px"><input type="checkbox" class="pc" data-k="openOnStartup" ${settings.openOnStartup !== false ? 'checked' : ''}><span><strong>Keep applying when Chrome is closed</strong><br><small class="muted">Job-AI starts with your computer and keeps applying in a small window.</small></span></label>
             <label class="checkbox-label" style="align-items:flex-start;margin:0 0 12px"><input type="checkbox" class="pc" data-k="realClicks" ${settings.realClicks ? 'checked' : ''}><span><strong>Human-like clicking</strong><br><small class="muted">Presses Send with a real click. Chrome shows a "debugging" bar for a second each time.</small></span></label>
             <div class="checkbox-label" style="align-items:flex-start;margin:0;justify-content:space-between;gap:12px"><span><strong>Auto-fill verification codes</strong><br><small class="muted">${settings.ghCodes ? 'On. Job-AI types Greenhouse email codes for you.' : 'Job-AI types Greenhouse email codes for you. Gmail, 2 minutes to set up.'}</small></span><button class="secondary" id="ghc-open" type="button">${settings.ghCodes ? 'Settings' : 'Set up'}</button></div>
             ${hasLicence ? `<div class="checkbox-label" style="align-items:flex-start;margin:12px 0 0;justify-content:space-between;gap:12px"><span><strong>Invite a friend</strong><br><small class="muted">They get 10 free applications. You get a free week.</small></span><button class="secondary" id="inv-open2" type="button">Invite</button></div>` : ''}
