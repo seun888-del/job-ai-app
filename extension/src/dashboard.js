@@ -2799,15 +2799,17 @@ VIEWS.tracker = async function renderTracker() {
   const sentJobs = all.filter((j) => j.status === 'applied');
   const ucOn = regionOf(S) === 'uk' && (P.country || 'United Kingdom') === 'United Kingdom';
   const logBtn = !sentJobs.length ? '' : ucOn ? '<button class="secondary" id="trk-uc" type="button">Copy for my UC journal</button>' : regionOf(S) === 'us' ? '<button class="secondary" id="trk-wsl" type="button">Work search log</button>' : '';
-  const f = trackerFilter;
-  const inTab = all.filter((j) => !j.trackerHidden && (f === 'all' || (f === 'applied' ? j.status === 'applied' : f === 'skipped' ? j.status === 'skipped' : !['applied', 'skipped'].includes(j.status))));
+  // Jobs Job-AI passed on or couldn't send are never shown: the Tracker is what it did for you.
+  const f = ['applied', 'open', 'all'].includes(trackerFilter) ? trackerFilter : 'applied';
+  const NOT_SHOWN = ['skipped', 'apply_failed'];
+  const inTab = all.filter((j) => !j.trackerHidden && !NOT_SHOWN.includes(j.status) && (f === 'all' || (f === 'applied' ? j.status === 'applied' : j.status !== 'applied')));
   // Search: every word typed must appear in the job title, company, site, status, reason or notes.
   const text = (j) => [j.title, j.company, SOURCE[j.source] || j.source, ((j.status === 'applied' && STAGE[j.stage]) || STATUS[j.status] || [j.status])[0], j.reason, j.notes].join(' ').toLowerCase();
   const matching = () => { const q = trackerQuery.toLowerCase().split(/\s+/).filter(Boolean); return q.length ? inTab.filter((j) => { const t = text(j); return q.every((w) => t.includes(w)); }) : inTab; };
   content.innerHTML = `
     <div class="page-header trk-head"><div><h2>Tracker</h2><p>Every application Job-AI made for you.</p></div>${logBtn}</div>
     ${statsHtml(all)}
-    <div class="ext-inline" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">${[['applied', 'Applied'], ['open', 'In progress'], ['all', 'All'], ['skipped', 'Not applied']].map(([k, l]) => `<button class="${f === k ? 'primary' : 'secondary'} trk-f" data-f="${k}">${l}</button>`).join('')}
+    <div class="ext-inline" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">${[['applied', 'Applied'], ['open', 'In progress'], ['all', 'All']].map(([k, l]) => `<button class="${f === k ? 'primary' : 'secondary'} trk-f" data-f="${k}">${l}</button>`).join('')}
       <input id="trk-q" type="search" placeholder="Search jobs, companies, notes" aria-label="Search the Tracker" value="${esc(trackerQuery)}" style="flex:1;min-width:200px;max-width:360px;margin:0;height:40px;padding:0 14px;border:1px solid var(--border, #d9d4c7);border-radius:10px;font-size:14px;background:var(--surface, #fff);color:var(--text, #1c1b17)"></div>
     <div id="trk-rows"></div>`;
   // Only the table redraws while typing, so the search box keeps focus.

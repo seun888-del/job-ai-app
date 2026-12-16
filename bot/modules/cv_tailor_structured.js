@@ -254,8 +254,23 @@ function houseStyle(line, uk) {
 // a recruiter. Truthful: the same anti-fabrication verifier (see below) rejects
 // any summary that introduces a tool/number/cert the CV doesn't already support,
 // falling back to the original. Kept to a single paragraph for the layout.
+// A plain, factual summary from the CV's own words, for a CV that has none.
+function plainSummary(cv, out) {
+  const head = String(cv.subtitle || (out.experience[0] && out.experience[0].title) || '').trim();
+  const skills = [...new Set((out.skills || []).flatMap((g) => String(g.items || '').split(/\s*,\s*/)).map((x) => x.trim()).filter((x) => x && x.length < 40))].slice(0, 6);
+  const titles = [...new Set(out.experience.map((j) => String(j.title || '').trim()).filter((t) => t && t.toLowerCase() !== head.toLowerCase()))].slice(0, 2);
+  if (!head && !skills.length) return '';
+  const list = (a) => (a.length > 1 ? `${a.slice(0, -1).join(', ')} and ${a[a.length - 1]}` : a[0]);
+  const parts = [`${head || 'Professional'}${skills.length ? ` with hands-on experience in ${list(skills)}` : ''}.`];
+  if (titles.length) parts.push(`Background includes roles as ${list(titles)}.`);
+  return parts.join(' ');
+}
+
 async function tailorProfile(profile, jobTitle, jdExcerpt, corpus, kwLine = '', employers = []) {
-  if (!profile || profile.trim().length < 30) return profile;
+  // No summary on the CV (common on CVs built from a LinkedIn profile with no About section):
+  // write one from the CV's own facts, under the same checks. A CV without one reads as unfinished.
+  const fresh = !profile || profile.trim().length < 30;
+  if (fresh && String(corpus || '').replace(/\s/g, '').length < 200) return profile;
   const prompt = `You are rewriting the professional summary at the top of a candidate's CV so it speaks directly to a specific job and reads naturally to a recruiter. Summarise ONLY what the CV already demonstrates — never inflate.
 
 JOB TITLE: ${jobTitle}
@@ -264,7 +279,7 @@ JOB DESCRIPTION (excerpt):
 ${jdExcerpt}
 
 CURRENT SUMMARY:
-${profile}
+${fresh ? '(The CV has no summary yet. Write one from the work history, skills and education below.)' : profile}
 ${kwLine}
 Write a NEW summary of 3 or 4 sentences, 60 to 90 words in total (about four lines on the page), that a recruiter for THIS job can take in at a glance:
 1. Who they are for this role: their job title or specialism, years of experience and core area, in the CV's own words.
@@ -287,7 +302,8 @@ Return ONLY the summary as a single paragraph — no label, no quotes, no commen
 THE CANDIDATE'S CV (the only source of facts):
 ${String(corpus).slice(0, 6000)}`;
   let retryNote = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const tries = fresh ? 5 : 3;
+  for (let attempt = 0; attempt < tries; attempt++) {
     try {
       const raw = (await llmChat(prompt + retryNote, 30000)) || '';
       const para = matchCVCapitals(noLongDashes(raw).replace(/^\s*(summary|profile)\s*[:\-]\s*/i, '').replace(/\s*\n+\s*/g, ' ').replace(/^["']+|["']+$/g, '').trim(), corpus);
@@ -297,14 +313,15 @@ ${String(corpus).slice(0, 6000)}`;
       const borrowed = borrowedAdvertWords(para, jdExcerpt, corpus + ' ' + jobTitle);
       // One or two stray advert words ("skilled") get a retry; the last attempt may keep them.
       // Three or more is the summary being written from the advert, never accepted.
-      const tooMuchAdvert = borrowed.length >= 3 || (borrowed.length && attempt < 2);
+      const tooMuchAdvert = borrowed.length >= 3 || (borrowed.length && attempt < tries - 1);
       const why = mixed ? 'mixes two jobs in one sentence' : words < 45 || words > 110 ? `${words} words` : REFUSAL_RE.test(para.slice(0, 120)) ? 'refusal' : introducesNewFacts(corpus, para) ? `new claim (${newFactsIn(corpus, para).join(', ')})` : aiPhrasesIn(corpus, para).length ? `AI-sounding (${aiPhrasesIn(corpus, para).join(', ')})` : upgradedBasics(corpus, para).length ? `raised skill level (${upgradedBasics(corpus, para).join(', ')})` : tooMuchAdvert ? `advert wording (${borrowed.join(', ')})` : '';
       if (!why) return para;
       console.log(`  [Tailor] Summary rewrite rejected: ${why}`);
       if (borrowed.length) retryNote = `\n\nYour last attempt copied these words from the advert that the CV never uses: ${borrowed.join(', ')}. Do not use them. Use the CV's own words.`;
+      else retryNote = `\n\nYour last attempt was rejected (${why}). Write it again without that, using only what the CV says.`;
     } catch (_) {}
   }
-  return shortProfile(profile);
+  return fresh ? (profile || '') : shortProfile(profile);
 }
 
 // ── Bullet selection (per role) ──────────────────────────────────────────────
@@ -782,6 +799,9 @@ async function tailorStructured(cv, jobTitle, jdText, missingKeywords = [], cvFu
   ].join('  ');
   kw.cvCorpus = corpus;
   out.profile = await tailorProfile(cv.profile, jobTitle, jd, corpus, kw.line || '', out.experience.map((j) => String(j.company || '').split(/[,(|]/)[0].trim()));
+  // Still no summary (a CV without one, and every AI draft failed the checks): a plain one made
+  // only from the CV's own headline, job titles and skills. Never invented, never left blank.
+  if (!String(out.profile || '').trim()) out.profile = plainSummary(cv, out);
   console.log(`  [Tailor] Summary ${out.profile === cv.profile ? 'kept original' : 'rewritten to JD'}`);
 
   // 2. Bullets — select most relevant per role AND lightly reword to the JD,
